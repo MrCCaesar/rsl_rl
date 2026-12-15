@@ -6,10 +6,11 @@ import torch
 import torch.nn as nn
 
 from rsl_rl.modules.mirror import MirrorSpec
+from rsl_rl.modules.se_execution import CudaExecution
 from rsl_rl.modules.se_mlp import SELinear
 
 
-class SEGRU(nn.Module):
+class SEGRU(CudaExecution, nn.Module):
     """Time-major GRU sharing parameters across mirror pairs in all three gates."""
 
     def __init__(self, input_spec: MirrorSpec, hidden_size: int = 256, num_layers: int = 1) -> None:
@@ -37,11 +38,14 @@ class SEGRU(nn.Module):
         """Process a sequence and return outputs and final hidden state."""
         if x.ndim != 3 or x.size(-1) != self.input_size:
             raise ValueError("Expected SEGRU input with shape [time, batch, input_size].")
+        if h is not None and h.shape != (self.num_layers, x.size(1), self.hidden_size):
+            raise ValueError("Expected SEGRU hidden state with shape [layers, batch, hidden_size].")
+        return self._execute(x) if h is None else self._execute(x, h)
+
+    def _eager(self, x: torch.Tensor, h: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
         shape = (self.num_layers, x.size(1), self.hidden_size)
         if h is None:
             h = x.new_zeros(shape)
-        elif h.shape != shape:
-            raise ValueError(f"Expected SEGRU hidden state with shape {shape}.")
         return torch._VF.gru(
             x, h.contiguous(), self._weights(), True, self.num_layers, 0.0, self.training, False, False
         )
@@ -56,3 +60,34 @@ class SEGRU(nn.Module):
         for param, weight in zip(gru.parameters(), weights):
             param.copy_(weight)
         return gru
+
+    def _gru_inference(self, x: torch.Tensor, h: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+        params = tuple(self.parameters())
+        if any(p.is_inference() for p in params):
+            return self._eager(x, h)
+        key = (torch.cuda.current_stream().cuda_stream, tuple((p._version, p.data_ptr()) for p in params))
+        previous, weights, zero = self.__dict__.get("_dense", (None, None, None))
+        if previous != key:
+            weights = self._weights()
+            if torch.backends.cudnn.is_acceptable(weights[0]) and torch._use_cudnn_rnn_flatten_weight():
+                from torch.backends.cudnn.rnn import get_cudnn_mode
+
+                torch._cudnn_rnn_flatten_weight(
+                    weights,
+                    4,
+                    self.input_size,
+                    get_cudnn_mode("GRU"),
+                    self.hidden_size,
+                    0,
+                    self.num_layers,
+                    False,
+                    False,
+                )
+            self._dense = (key, weights, None)
+            zero = None
+        if h is None:
+            if zero is None or zero.size(1) != x.size(1):
+                zero = x.new_zeros(self.num_layers, x.size(1), self.hidden_size)
+                self._dense = (key, weights, zero)
+            h = zero
+        return torch._VF.gru(x, h.contiguous(), weights, True, self.num_layers, 0.0, False, False, False)

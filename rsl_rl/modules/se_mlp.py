@@ -8,6 +8,7 @@ import torch.nn as nn
 from collections.abc import Sequence
 
 from rsl_rl.modules.mirror import MirrorSpec
+from rsl_rl.modules.se_execution import SequentialExecution
 from rsl_rl.utils import resolve_nn_activation
 
 
@@ -26,8 +27,9 @@ class SELinear(nn.Module):
         n, m = len(input_spec), len(output_spec)
         if not n or not m:
             raise ValueError("SELinear requires non-empty input and output representations.")
+        self.paired_input = n % 2 == 0 and input_spec == MirrorSpec.paired(n)
         self.transpose = m % 2 != 0 or output_spec != MirrorSpec.paired(m)
-        if self.transpose and input_spec != MirrorSpec.paired(n):
+        if self.transpose and not self.paired_input:
             raise ValueError("SELinear requires paired hidden features on at least one side.")
         other = output_spec if self.transpose else input_spec
         self.register_buffer("indices", torch.tensor(other.permutation), persistent=False)
@@ -49,10 +51,15 @@ class SELinear(nn.Module):
 
     def expanded(self) -> tuple[torch.Tensor, torch.Tensor]:
         """Materialize differentiable weights in standard linear-layer layout."""
-        reflected = self.weight.index_select(1, self.indices) * self.signs
+        if self.paired_input and not self.transpose:
+            reflected = self.weight.unflatten(1, (-1, 2)).flip(-1).flatten(1)
+        else:
+            reflected = self.weight.index_select(1, self.indices) * self.signs
         weight = torch.stack((self.weight, reflected), dim=1).flatten(0, 1)
+        if not self.transpose:
+            return weight, self.bias.repeat_interleave(2)
         bias = nn.functional.pad(self.bias, (0, 1)).index_select(0, self.bias_indices) * self.bias_signs
-        return (weight.t() if self.transpose else weight), bias
+        return weight.t(), bias
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Apply the expanded map."""
@@ -68,7 +75,7 @@ class SELinear(nn.Module):
         return layer
 
 
-class SEMLP(nn.Sequential):
+class SEMLP(SequentialExecution, nn.Sequential):
     """Mirror-equivariant MLP with paired hidden features."""
 
     def __init__(
@@ -103,3 +110,12 @@ class SEMLP(nn.Sequential):
     def output_layer(self) -> SELinear:
         """Return the final affine map."""
         return next(layer for layer in reversed(list(self)) if isinstance(layer, SELinear))
+
+    def _inference_weights(self) -> tuple[torch.Tensor, ...]:
+        return tuple(t for layer in self if isinstance(layer, SELinear) for t in layer.expanded())
+
+    def _inference(self, weights: tuple[torch.Tensor, ...], x: torch.Tensor) -> torch.Tensor:
+        it = iter(weights)
+        for layer in self:
+            x = nn.functional.linear(x, next(it), next(it)) if isinstance(layer, SELinear) else layer(x)
+        return x

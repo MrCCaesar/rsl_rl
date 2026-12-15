@@ -307,3 +307,38 @@ def test_se_group_order_and_privileged_values() -> None:
     for key, rule in rules.items():
         mirrored[key] = rule.apply(obs[key])
     torch.testing.assert_close(model(obs), model(mirrored), atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph replay requires CUDA")
+def test_se_cuda_replay_multiple_forwards() -> None:
+    """Keep outputs, saved activations and returned gradients independent across calls."""
+    import copy
+
+    from rsl_rl.modules import SEMLP, MirrorSpec
+
+    spec = MirrorSpec.signed_permutation([1, 0, 2, 3], [-1, -1, -1, 1])
+    model = SEMLP(4, 4, input_spec=spec, output_spec=spec, hidden_dims=[16]).cuda()
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+    x = torch.randn(8, 4, device="cuda", requires_grad=True)
+    with torch.inference_mode():
+        for _ in range(5):
+            model(x)
+    for _ in range(3):
+        model(x).sum().backward()
+    for _ in range(2):
+        optimizer.zero_grad()
+        y = torch.randn_like(x, requires_grad=True)
+        first = model(x)
+        second = model(y)
+        inputs = (x, y, *model.parameters())
+        actual = torch.autograd.grad(first.square().sum() + second.sum(), inputs)
+        expected = torch.autograd.grad(model._eager(x).square().sum() + model._eager(y).sum(), inputs)
+        torch.testing.assert_close(actual, expected)
+        for p, g in zip(model.parameters(), actual[2:]):
+            p.grad = g
+        optimizer.step()
+        with torch.no_grad():
+            torch.testing.assert_close(model(x), model._eager(x))
+    with torch.no_grad():
+        torch.testing.assert_close(copy.deepcopy(model)(x), model._eager(x))
+        torch.testing.assert_close(model(x[:2]), model._eager(x[:2]))

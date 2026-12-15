@@ -318,3 +318,26 @@ def test_se_gru_nonzero_state() -> None:
         gru(spec.apply(x), hidden.apply(h)), tuple(hidden.apply(y) for y in result), atol=1e-10, rtol=1e-10
     )
     torch.testing.assert_close(gru.materialize()(x, h), result, atol=1e-10, rtol=1e-10)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph replay requires CUDA")
+def test_se_cuda_gru_replay() -> None:
+    """Preserve both output derivatives and refresh packed weights after updates."""
+    from rsl_rl.modules import SEGRU, MirrorSpec
+
+    gru = SEGRU(MirrorSpec.paired(4), 8).cuda()
+    x = torch.randn(4, 3, 4, device="cuda")
+    h = torch.randn(1, 3, 8, device="cuda", requires_grad=True)
+    for _ in range(5):
+        with torch.no_grad():
+            gru(x, h)
+        gru(x, h)[0].sum().backward()
+    with torch.no_grad():
+        next(gru.parameters()).add_(0.1)
+        torch.testing.assert_close(gru(x, h), gru._eager(x, h))
+    inputs = (h, *gru.parameters())
+    y, last = gru(x, h)
+    actual = torch.autograd.grad(y.square().mean() + last.sum(), inputs)
+    y, last = gru._eager(x, h)
+    expected = torch.autograd.grad(y.square().mean() + last.sum(), inputs)
+    torch.testing.assert_close(actual, expected)

@@ -1170,3 +1170,27 @@ and exposes ``reset()``. ONNX takes ``h_in`` and returns ``h_out``.
 
 These networks implement the mirror constraints from
 `SWAP <https://arxiv.org/abs/2606.19928>`_ for actor-critic training.
+
+CUDA execution
+~~~~~~~~~~~~~~
+
+For repeated, fixed-shape FP32 calls on one CUDA device, the SE modules
+automatically reuse expanded weights during inference. SEGRU packs the
+weights for cuDNN and supplies its own zero initial state only when the
+caller omits the hidden state. SEMLP and SECNN capture the dense inference
+path after three matching calls. Use standard optimizer steps or in-place
+updates under ``torch.no_grad()`` so tensor version counters invalidate the
+cache. Direct writes through ``.data`` bypass those counters.
+
+With gradients enabled, the modules capture the forward and backward
+computations separately, including the differentiable weight expansion.
+Calls retain independent outputs. Reusing a module before backward can
+require replaying a forward pass to restore its activations. Each module
+keeps one training graph and one inference shape at most. Switching shapes
+or streams can repeat the warm-up. Allow for capture time and extra CUDA
+memory when comparing short workloads.
+
+CPU, automatic mixed precision, distributed training, and
+``torch.compile`` use the regular tensor implementation. When an outer CUDA
+graph captures a module, it owns subsequent execution of that module
+without nested replay. Exported policies continue to use standard layers.

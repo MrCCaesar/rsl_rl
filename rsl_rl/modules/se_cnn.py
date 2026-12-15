@@ -8,6 +8,7 @@ from typing import Any
 
 from rsl_rl.modules.cnn import CNN
 from rsl_rl.modules.mirror import MirrorSpec
+from rsl_rl.modules.se_execution import SequentialExecution
 
 
 class _MirrorConv(nn.Module):
@@ -28,12 +29,15 @@ class _MirrorConv(nn.Module):
         return torch.stack((self.weight, reflected), 1).flatten(0, 1), self.bias.repeat_interleave(2)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.convolve(x, *self.expanded())
+
+    def convolve(self, x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor) -> torch.Tensor:
         padding = self.padding
         if self.padding_mode != "zeros":
             h, w = padding
             x = nn.functional.pad(x, (w, w, h, h), mode=self.padding_mode)
             padding = (0, 0)
-        return nn.functional.conv2d(x, *self.expanded(), self.stride, padding, self.dilation)
+        return nn.functional.conv2d(x, weight, bias, self.stride, padding, self.dilation)
 
     @torch.no_grad()
     def materialize(self) -> nn.Conv2d:
@@ -54,7 +58,7 @@ class _MirrorConv(nn.Module):
         return layer
 
 
-class SECNN(CNN):
+class SECNN(SequentialExecution, CNN):
     """Lift horizontally mirrored images into pairs of reflected feature maps."""
 
     def __init__(
@@ -98,3 +102,17 @@ class SECNN(CNN):
         if self.output_channels is None:
             permutation = torch.arange(self.output_dim).reshape(channels // 2, 2, -1, width).flip((1, 3)).flatten()
             self.output_spec = MirrorSpec(tuple(permutation.tolist()), (1,) * len(permutation))
+
+    def _inference_weights(self) -> tuple[torch.Tensor, ...]:
+        return tuple(
+            t.contiguous(memory_format=torch.channels_last) if t.ndim == 4 else t
+            for layer in self
+            if isinstance(layer, _MirrorConv)
+            for t in layer.expanded()
+        )
+
+    def _inference(self, weights: tuple[torch.Tensor, ...], x: torch.Tensor) -> torch.Tensor:
+        it = iter(weights)
+        for layer in self:
+            x = layer.convolve(x, next(it), next(it)) if isinstance(layer, _MirrorConv) else layer(x)
+        return x
