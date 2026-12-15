@@ -259,3 +259,51 @@ def test_composed_network_distribution_initialization(distribution: str, network
     assert outputs.shape == (NUM_ENVS, NUM_ACTIONS)
     assert torch.isfinite(outputs).all()
     torch.jit.script(model.eval().as_jit())
+
+
+def test_mirror_history_and_validation() -> None:
+    """Preserve time order and reject invalid mirror rules."""
+    from rsl_rl.modules import MirrorSpec
+
+    frame = MirrorSpec.concat(MirrorSpec.paired(2), MirrorSpec.signed_permutation([0], [-1]))
+    history = frame.repeat(2)
+    x = torch.arange(6)
+    assert history.apply(x).tolist() == [1, 0, -2, 4, 3, -5]
+    assert torch.equal(history.apply(history.apply(x)), x)
+    assert MirrorSpec.signed_permutation(**history.to_dict()) == history
+    with pytest.raises(ValueError):
+        MirrorSpec.signed_permutation([1, 0], [-1, 1])
+    with pytest.raises(ValueError):
+        MirrorSpec.signed_permutation([0, 0], [1, 1])
+    with pytest.raises(ValueError):
+        MirrorSpec.paired(3)
+
+
+def test_se_mlp_survives_optimizer_step() -> None:
+    """Check the output sign, invariant bias and gradients in double precision."""
+    from rsl_rl.modules import SEMLP, MirrorSpec
+
+    spec = MirrorSpec.signed_permutation([1, 0, 2, 3], [-1, -1, -1, 1])
+    model = SEMLP(4, 4, input_spec=spec, output_spec=spec, hidden_dims=[8, 6]).double()
+    x = torch.randn(5, 4, dtype=torch.float64)
+    optimizer = torch.optim.Adam(model.parameters())
+    model(x).square().sum().backward()
+    assert all(p.grad is not None and p.grad.isfinite().all() for p in model.parameters())
+    optimizer.step()
+    torch.testing.assert_close(model(spec.apply(x)), spec.apply(model(x)), atol=1e-10, rtol=1e-10)
+
+
+def test_se_group_order_and_privileged_values() -> None:
+    """Combine differently transformed groups in configured order."""
+    from rsl_rl.models import SEMLPModel
+    from rsl_rl.modules import MirrorSpec
+
+    obs = make_obs(4, 8)
+    obs["privileged"] = torch.randn(4, 1)
+    groups = {"critic": ["privileged", "policy"]}
+    rules = {"policy": MirrorSpec.paired(8), "privileged": MirrorSpec.signed_permutation([0], [-1])}
+    model = SEMLPModel(obs, groups, "critic", 1, equivariance_cfg={"observations": rules}, hidden_dims=[8])
+    mirrored = obs.clone()
+    for key, rule in rules.items():
+        mirrored[key] = rule.apply(obs[key])
+    torch.testing.assert_close(model(obs), model(mirrored), atol=1e-5, rtol=1e-5)

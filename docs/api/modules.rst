@@ -40,3 +40,21 @@ Distribution
    :members:
    :undoc-members:
 
+
+Mirror-equivariant modules
+--------------------------
+
+.. automodule:: rsl_rl.modules.mirror
+   :members:
+
+.. automodule:: rsl_rl.modules.se_mlp
+   :members:
+
+.. automodule:: rsl_rl.modules.se_cnn
+   :members:
+
+.. automodule:: rsl_rl.modules.se_gru
+   :members:
+
+.. automodule:: rsl_rl.modules.se_distribution
+   :members:

@@ -461,13 +461,16 @@ class SquashedGaussianDistribution(Distribution):
         if self.init_std is None:
             return
         # Invert the bounded log standard deviation mapping to initialize the output head
-        log_std_min, log_std_max = self.log_std_range
-        normalized = 2.0 * (np.log(self.init_std) - log_std_min) / (log_std_max - log_std_min) - 1.0
         torch.nn.init.zeros_(mlp.output_layer.weight[self.output_dim :])  # type: ignore
         torch.nn.init.constant_(
             mlp.output_layer.bias[self.output_dim :],  # type: ignore
-            float(np.arctanh(np.clip(normalized, -0.99, 0.99))),
+            self._initial_scale_bias(self.init_std),
         )
+
+    def _initial_scale_bias(self, std: float) -> float:
+        log_std_min, log_std_max = self.log_std_range
+        normalized = 2.0 * (np.log(std) - log_std_min) / (log_std_max - log_std_min) - 1.0
+        return float(np.arctanh(np.clip(normalized, -0.99, 0.99)))
 
     def _scale(self, squashed: torch.Tensor) -> torch.Tensor:
         """Map normalized actions to the fixed action range."""

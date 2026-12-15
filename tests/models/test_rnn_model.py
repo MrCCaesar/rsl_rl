@@ -302,3 +302,19 @@ class TestRNNModelONNXExport:
 
             assert [i.name for i in loaded.graph.input] == onnx_model.input_names
             assert [o.name for o in loaded.graph.output] == onnx_model.output_names
+
+
+def test_se_gru_nonzero_state() -> None:
+    """Compare full reflected sequences and final states with a materialized GRU."""
+    from rsl_rl.modules import SEGRU, MirrorSpec
+
+    spec = MirrorSpec.signed_permutation([1, 0, 2], [-1, -1, -1])
+    hidden = MirrorSpec.paired(6)
+    gru = SEGRU(spec, 6, 2).double()
+    x = torch.randn(5, 4, 3, dtype=torch.float64)
+    h = torch.randn(2, 4, 6, dtype=torch.float64)
+    result = gru(x, h)
+    torch.testing.assert_close(
+        gru(spec.apply(x), hidden.apply(h)), tuple(hidden.apply(y) for y in result), atol=1e-10, rtol=1e-10
+    )
+    torch.testing.assert_close(gru.materialize()(x, h), result, atol=1e-10, rtol=1e-10)

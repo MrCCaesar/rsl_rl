@@ -577,3 +577,54 @@ class TestSharedCNNEncoders:
         assert ppo.optimizer.state[shared]["step"] == 1
         # The first Adam step moves each parameter by the learning rate
         torch.testing.assert_close((before - shared.detach()).abs().max().item(), 1e-3, atol=1e-6, rtol=0)
+
+
+@pytest.mark.parametrize("kind", ["mlp", "cnn", "rnn"])
+def test_se_ppo_training(kind: str) -> None:
+    """Train paired policies with scalar invariant values and verify the exported actor."""
+    from rsl_rl.modules import MirrorSpec
+    from rsl_rl.runners import OnPolicyRunner
+    from tests.runners.test_on_policy_runner import DummyEnv, _make_train_cfg
+
+    env = DummyEnv(include_image=kind == "cnn")
+    cfg = _make_train_cfg(kind)
+    action = MirrorSpec.signed_permutation([1, 0, 2, 3], [-1, -1, -1, 1])
+    spec = {
+        "observations": {"policy": MirrorSpec.paired(8).to_dict(), "image": {"flip": "horizontal"}},
+        "actions": action.to_dict(),
+    }
+    for role in ("actor", "critic"):
+        cfg[role].update(
+            class_name={"rnn": "SEGRUModel", "cnn": "SECNNModel", "mlp": "SEMLPModel"}[kind],
+            equivariance_cfg=spec,
+            obs_normalization=True,
+        )
+        if kind == "cnn":
+            cfg[role]["cnn_cfg"]["kernel_size"] = 4
+    cfg["actor"]["distribution_cfg"]["class_name"] = "SEGaussianDistribution"
+    runner = OnPolicyRunner(env, cfg, device="cpu")
+    actor, critic = runner.alg.actor, runner.alg.critic
+    old = [next(m.parameters()).detach().clone() for m in (actor, critic)]
+    runner.learn(1)
+    obs = env.get_observations()
+    mirrored = obs.clone()
+    mirrored["policy"] = MirrorSpec.paired(8).apply(obs["policy"])
+    if kind == "cnn":
+        mirrored["image"] = obs["image"].flip(-1)
+    for model, initial in zip((actor, critic), old):
+        assert not torch.equal(next(model.parameters()), initial)
+        model.reset()
+        model.eval()
+    with torch.no_grad():
+        actor(obs, stochastic_output=True)
+        mean, std = actor.output_distribution_params
+        actor.reset()
+        actor(mirrored, stochastic_output=True)
+        torch.testing.assert_close(actor.output_mean, action.apply(mean), atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(actor.output_std, std[:, list(action.permutation)])
+        value = critic(obs)
+        critic.reset()
+        torch.testing.assert_close(critic(mirrored), value, atol=1e-5, rtol=1e-5)
+        scripted = torch.jit.script(actor.as_jit())
+        args = ([obs["image"][:1]],) if kind == "cnn" else ()
+        torch.testing.assert_close(scripted(obs["policy"][:1], *args), mean[:1], atol=1e-5, rtol=1e-5)

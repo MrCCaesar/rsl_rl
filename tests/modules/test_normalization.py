@@ -179,3 +179,23 @@ def test_normalizer_standard_deviation_buffer_identity() -> None:
     original = normalizer._std
     normalizer.update(torch.randn(8, 3))
     assert normalizer._std is original
+
+
+def test_se_normalization_matches_mirror_pairs() -> None:
+    """Compare streaming moments against explicit mirror augmentation."""
+    from rsl_rl.modules import MirrorSpec, SEEmpiricalNormalization
+
+    spec = MirrorSpec.signed_permutation([1, 0, 2, 3], [-1, -1, -1, 1])
+    norm = SEEmpiricalNormalization(spec)
+    reference = EmpiricalNormalization(4)
+    for size in (5, 9, 3):
+        x = torch.randn(size, 4) + torch.arange(4)
+        norm.update(x)
+        reference.update(torch.cat([x, spec.apply(x)]))
+        for actual, expected in (
+            (norm.mean, reference.mean),
+            (norm.std, reference.std),
+            (norm(x), reference(x)),
+            (norm(spec.apply(x)), spec.apply(norm(x))),
+        ):
+            torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)

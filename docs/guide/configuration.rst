@@ -1069,3 +1069,104 @@ Depending on the algorithm and extensions used, RSL-RL expects different observa
 
 Incomplete or incorrect configurations are handled in :func:`~rsl_rl.utils.utils.resolve_obs_groups`, which provides 
 detailed information on how errors are resolved.
+
+
+Mirror-equivariant models
+-------------------------
+
+For a task with left-right reflection symmetry, set each model's
+``equivariance_cfg`` to describe how its observations and actions transform.
+The network shares parameters across mirror pairs. The algorithm's
+``symmetry_cfg`` independently controls data augmentation and mirror loss.
+Leave that extension disabled for recurrent PPO.
+
+For example, suppose a policy frame contains two coordinates exchanged by
+reflection, a lateral velocity that changes sign and an invariant height.
+The following configuration uses two frames in chronological order, two
+actions that exchange and change sign, and a privileged scalar for the critic.
+
+.. code-block:: python
+
+   from rsl_rl.modules import MirrorSpec
+
+   frame = MirrorSpec.concat(
+       MirrorSpec.paired(2),
+       MirrorSpec.signed_permutation([0], [-1]),
+       MirrorSpec.identity(1),
+   )
+   reflection = {
+       "observations": {
+           "policy": frame.repeat(2).to_dict(),
+           "privileged": MirrorSpec.identity(1).to_dict(),
+       },
+       "actions": MirrorSpec.signed_permutation([1, 0], [-1, -1]).to_dict(),
+   }
+   obs_groups = {"actor": ["policy"], "critic": ["policy", "privileged"]}
+   common = {
+       "equivariance_cfg": reflection,
+       "hidden_dims": [128, 64],
+       "activation": "elu",
+       "obs_normalization": True,
+   }
+   actor = {
+       **common,
+       "class_name": "SEMLPModel",
+       "distribution_cfg": {"class_name": "SEGaussianDistribution", "init_std": 1.0},
+   }
+   critic = {**common, "class_name": "SEMLPModel"}
+
+For a vector ``x``, coordinate ``i`` reflects to
+``signs[i] * x[permutation[i]]``. Applying the rule twice must recover the
+input. Match the actual coordinate order of each TensorDict key. Each model
+selects its keys using ``obs_groups``. Pairing within hidden layers requires
+positive even total widths. Observation normalization defaults to off.
+Enabling it merges the moments of each vector batch and its reflection.
+Use the same reflection rules when restoring a checkpoint.
+
+For SAC, replace the distribution and use an action-value critic.
+Each critic output stays invariant when both observation and action reflect.
+This applies to scalar values and to individual logits in categorical SAC.
+
+.. code-block:: python
+
+   sac_actor = {
+       **actor,
+       "distribution_cfg": {"class_name": "SquashedGaussianDistribution", "action_range": (-1.0, 1.0)},
+   }
+   sac_critic = {**common, "class_name": "QSEMLPModel"}
+
+The actor ties the Gaussian scales for paired actions in PPO. In SAC the
+scale head permutes without sign changes. Action intervals must map onto
+each other under the configured signed permutation. Ordinary and SE models
+can be mixed. Only SE components enforce reflection constraints.
+
+For visual inputs, add an image key with ``{"flip": "horizontal"}`` to the
+observation rules and include the key in the desired observation groups.
+Use ``SECNNModel`` for actors and PPO critics and ``QSECNNModel`` for SAC critics.
+For a 32 by 32 input the following encoder has aligned horizontal grids.
+
+.. code-block:: python
+
+   reflection["observations"]["depth"] = {"flip": "horizontal"}
+   visual_groups = {"actor": ["policy", "depth"], "critic": ["policy", "privileged", "depth"]}
+   encoder = {"output_channels": [16, 32], "kernel_size": [4, 3], "stride": 2, "norm": "none"}
+   visual_actor = {**actor, "class_name": "SECNNModel", "cnn_cfg": encoder}
+   visual_critic = {**critic, "class_name": "SECNNModel", "cnn_cfg": encoder}
+
+Use even channel counts, ``norm="none"`` and flattened encoder outputs. A
+horizontal sliding window must cover the same positions in reverse after
+reflection. With symmetric padding, the remainder of
+``(width + 2 * padding - dilation * (kernel_size - 1) - 1) % stride``
+must be zero for each convolution and local pooling layer. Global average
+and maximum pooling are supported.
+
+For recurrent PPO, select ``SEGRUModel`` with vector observation groups.
+Set ``rnn_hidden_dim`` to a positive even width. Hidden states exchange
+adjacent coordinates without reversing time. SAC does not support recurrent
+models. Export the deterministic actor through the runner's existing
+``export_policy_to_jit`` and ``export_policy_to_onnx`` methods. Both paths
+materialize standard layers. TorchScript keeps recurrent state internally
+and exposes ``reset()``. ONNX takes ``h_in`` and returns ``h_out``.
+
+These networks implement the mirror constraints from
+`SWAP <https://arxiv.org/abs/2606.19928>`_ for actor-critic training.

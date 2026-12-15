@@ -363,3 +363,17 @@ def test_squashed_gaussian_initial_standard_deviation(kwargs: dict) -> None:
     distribution.init_mlp_weights(mlp)
     distribution.update(mlp(torch.randn(4, 3)))
     torch.testing.assert_close(distribution.std, torch.full((4, 2), 0.5))
+
+
+def test_se_action_bounds_and_scale_initialization() -> None:
+    """Validate mirrored bounds and the paired output-row layout."""
+    from rsl_rl.modules import SEMLP, MirrorSpec, SESquashedGaussianDistribution
+
+    spec = MirrorSpec.paired(2)
+    with pytest.raises(ValueError, match="Action range"):
+        SESquashedGaussianDistribution(2, spec, action_range=([-1, -1], [1, 2]))
+    dist = SESquashedGaussianDistribution(2, spec, init_std=0.5)
+    mlp = SEMLP(2, [2, 2], input_spec=spec, output_spec=spec.repeat(2), hidden_dims=[8])
+    dist.init_mlp_weights(mlp)
+    dist.update(mlp(torch.randn(3, 2)))
+    torch.testing.assert_close(dist.std, torch.full((3, 2), 0.5))

@@ -281,3 +281,16 @@ def test_action_conditioned_cnn(output_dim: int) -> None:
         model.as_jit()
     with pytest.raises(NotImplementedError, match="ONNX"):
         model.as_onnx()
+
+
+def test_se_cnn_grid() -> None:
+    """Reject offset grids and preserve reflection through two convolutions and pooling."""
+    from rsl_rl.modules import SECNN
+
+    with pytest.raises(ValueError, match="misaligned"):
+        SECNN((6, 6), 1, [4], 3, stride=2)
+    with pytest.raises(ValueError, match="misaligned"):
+        SECNN((6, 6), 1, [4], 3, max_pool=True)
+    model = SECNN((11, 11), 1, [4, 6], 3, max_pool=[True, False], global_pool="avg").double()
+    x = torch.randn(3, 1, 11, 11, dtype=torch.float64)
+    torch.testing.assert_close(model(x.flip(-1)), model.output_spec.apply(model(x)), atol=1e-10, rtol=1e-10)

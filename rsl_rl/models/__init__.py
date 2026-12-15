@@ -8,11 +8,17 @@
 from .cnn_model import CNNModel, QCNNModel
 from .mlp_model import MLPModel, QMLPModel
 from .rnn_model import RNNModel
+from .se_model import QSECNNModel, QSEMLPModel, SECNNModel, SEGRUModel, SEMLPModel
 
 __all__ = [
     "CNNModel",
     "MLPModel",
     "QCNNModel",
     "QMLPModel",
+    "QSECNNModel",
+    "QSEMLPModel",
     "RNNModel",
+    "SECNNModel",
+    "SEGRUModel",
+    "SEMLPModel",
 ]
