@@ -294,6 +294,29 @@ class TestRNNModelONNXExport:
             assert [o.name for o in loaded.graph.output] == onnx_model.output_names
 
 
+@torch.no_grad()
+def test_se_gru_export_state() -> None:
+    """Compare recurrent policy outputs and state across steps and after reset."""
+    from rsl_rl.models import SEGRUModel
+    from rsl_rl.modules import MirrorSpec
+
+    obs = make_obs(1, OBS_DIM)
+    cfg = {"observations": {"policy": MirrorSpec.paired(OBS_DIM)}, "actions": MirrorSpec.paired(NUM_ACTIONS)}
+    model = SEGRUModel(
+        obs, {"actor": ["policy"]}, "actor", NUM_ACTIONS, equivariance_cfg=cfg, rnn_hidden_dim=16, hidden_dims=[8]
+    ).eval()
+    scripted = torch.jit.script(model.as_jit())
+    first = model(obs)
+    torch.testing.assert_close(scripted(obs["policy"]), first)
+    hidden = model.get_hidden_state()
+    next_obs = make_obs(1, OBS_DIM)
+    second = model(next_obs)
+    torch.testing.assert_close(scripted(next_obs["policy"]), second)
+    torch.testing.assert_close(model.as_onnx()(next_obs["policy"], hidden), (second, model.get_hidden_state()))
+    scripted.reset()
+    torch.testing.assert_close(scripted(obs["policy"]), first)
+
+
 def test_se_gru_nonzero_state() -> None:
     """Compare full reflected sequences and final states with a materialized GRU."""
     from rsl_rl.modules import SEGRU, MirrorSpec
