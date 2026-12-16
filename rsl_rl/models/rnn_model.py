@@ -60,7 +60,6 @@ class RNNModel(MLPModel):
         """
         self.latent_dim = rnn_hidden_dim
 
-        # Initialize the parent MLP model
         super().__init__(
             obs,
             obs_groups,
@@ -73,16 +72,13 @@ class RNNModel(MLPModel):
             distribution_cfg,
         )
 
-        # RNN
         self.rnn = RNN(self.obs_dim, rnn_hidden_dim, rnn_num_layers, rnn_type)
 
     def get_latent(
         self, obs: TensorDict, masks: torch.Tensor | None = None, hidden_state: HiddenState = None
     ) -> torch.Tensor:
         """Build the model latent by passing normalized observation groups through the RNN."""
-        # Extract and concatenate observation groups and normalize
         latent = super().get_latent(obs)
-        # Pass through the RNN
         latent = self.rnn(latent, masks, hidden_state).squeeze(0)
         return latent
 
@@ -123,7 +119,7 @@ class _TorchGRUModel(nn.Module):
         """Create a TorchScript-friendly copy of a GRU-based RNNModel."""
         super().__init__()
         self.obs_normalizer = copy.deepcopy(model.obs_normalizer)
-        self.rnn = copy.deepcopy(model.rnn.rnn)  # Access underlying torch module to avoid wrapper logic during export
+        self.rnn = copy.deepcopy(model.rnn.rnn)
         self.mlp = copy.deepcopy(model.mlp)
         if model.distribution is not None:
             self.deterministic_output = model.distribution.as_deterministic_output_module()
@@ -157,7 +153,7 @@ class _TorchLSTMModel(nn.Module):
         """Create a TorchScript-friendly copy of an LSTM-based RNNModel."""
         super().__init__()
         self.obs_normalizer = copy.deepcopy(model.obs_normalizer)
-        self.rnn = copy.deepcopy(model.rnn.rnn)  # Access underlying torch module to avoid wrapper logic during export
+        self.rnn = copy.deepcopy(model.rnn.rnn)
         self.mlp = copy.deepcopy(model.mlp)
         if model.distribution is not None:
             self.deterministic_output = model.distribution.as_deterministic_output_module()
@@ -198,14 +194,13 @@ class _OnnxRNNModel(nn.Module):
         """Create an ONNX-export wrapper around an RNNModel."""
         super().__init__()
         self.obs_normalizer = copy.deepcopy(model.obs_normalizer)
-        self.rnn = copy.deepcopy(model.rnn.rnn)  # Access underlying torch module to avoid wrapper logic during export
+        self.rnn = copy.deepcopy(model.rnn.rnn)
         self.mlp = copy.deepcopy(model.mlp)
         if model.distribution is not None:
             self.deterministic_output = model.distribution.as_deterministic_output_module()
         else:
             self.deterministic_output = nn.Identity()
 
-        # Detect RNN type
         if isinstance(self.rnn, nn.LSTM):
             self.rnn_type = "lstm"
         elif isinstance(self.rnn, nn.GRU):

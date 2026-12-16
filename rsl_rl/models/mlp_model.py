@@ -57,17 +57,14 @@ class MLPModel(nn.Module):
         """
         super().__init__()
 
-        # Resolve observation groups and dimensions
         self.obs_groups, self.obs_dim = self._get_obs_dim(obs, obs_groups, obs_set)
 
-        # Observation normalization
         self.obs_normalization = obs_normalization
         if obs_normalization:
             self.obs_normalizer = EmpiricalNormalization(self.obs_dim)
         else:
             self.obs_normalizer = torch.nn.Identity()
 
-        # Distribution
         if distribution_cfg is not None:
             dist_class, dist_cfg = resolve_class(distribution_cfg)
             self.distribution: Distribution | None = dist_class(output_dim, **dist_cfg)
@@ -76,14 +73,12 @@ class MLPModel(nn.Module):
             self.distribution = None
             mlp_output_dim = output_dim
 
-        # MLP
         if network_cfg is None:
             self.mlp = MLP(self._get_latent_dim(), mlp_output_dim, hidden_dims, activation)
         else:
             network_class, network_cfg = resolve_class(network_cfg)
             self.mlp = network_class(self._get_latent_dim(), mlp_output_dim, **network_cfg)
 
-        # Initialize distribution-specific MLP weights
         if self.distribution is not None:
             self.distribution.init_mlp_weights(self.mlp)
 
@@ -101,13 +96,9 @@ class MLPModel(nn.Module):
             was provided) and defaults to ``False``, meaning that even stochastic models will return deterministic
             outputs by default.
         """
-        # If observations are padded for recurrent training but the model is non-recurrent, unpad the observations
         obs = unpad_trajectories(obs, masks) if masks is not None and not self.is_recurrent else obs
-        # Get MLP input latent
         latent = self.get_latent(obs, masks, hidden_state)
-        # MLP forward pass
         mlp_output = self.mlp(latent)
-        # If stochastic output is requested, update the distribution and sample from it, otherwise return MLP output
         if self.distribution is not None:
             if stochastic_output:
                 self.distribution.update(mlp_output)
@@ -119,9 +110,7 @@ class MLPModel(nn.Module):
         self, obs: TensorDict, masks: torch.Tensor | None = None, hidden_state: HiddenState = None
     ) -> torch.Tensor:
         """Build the model latent by concatenating and normalizing selected observation groups."""
-        # Select and concatenate observations
         latent = torch.cat([obs[obs_group] for obs_group in self.obs_groups], dim=-1)
-        # Normalize observations
         latent = self.obs_normalizer(latent)
         return latent
 
@@ -178,10 +167,8 @@ class MLPModel(nn.Module):
     def update_normalization(self, obs: TensorDict) -> None:
         """Update observation-normalization statistics from a batch of observations."""
         if self.obs_normalization and self.obs_groups:
-            # Select and concatenate observations
             obs_list = [obs[obs_group] for obs_group in self.obs_groups]
             mlp_obs = torch.cat(obs_list, dim=-1)
-            # Update the normalizer parameters
             self.obs_normalizer.update(mlp_obs)  # type: ignore
 
     def _get_obs_dim(self, obs: TensorDict, obs_groups: dict[str, list[str]], obs_set: str) -> tuple[list[str], int]:

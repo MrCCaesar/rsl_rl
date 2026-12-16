@@ -53,17 +53,14 @@ class Distillation:
         optimizer: str = "adam",
         use_mixed_precision: bool = False,
         device: str = "cpu",
-        # Distributed training parameters
         multi_gpu_cfg: dict | None = None,
         grad_reduce_bucket_mb: float = 25,
-        **kwargs: dict,  # handle unused config parameters
+        **kwargs: dict,
     ) -> None:
         """Initialize the algorithm with models, storage, and optimization settings."""
-        # Device-related parameters
         self.device = device
         self.is_multi_gpu = multi_gpu_cfg is not None
 
-        # Multi-GPU parameters
         if multi_gpu_cfg is not None:
             self.gpu_global_rank = multi_gpu_cfg["global_rank"]
             self.gpu_world_size = multi_gpu_cfg["world_size"]
@@ -72,30 +69,24 @@ class Distillation:
             self.gpu_world_size = 1
         self.grad_reduce_bucket_mb = grad_reduce_bucket_mb
 
-        # Distillation components
         self.student = student.to(self.device)
         self.teacher = teacher.to(self.device)
 
-        # Handles to the uncompiled modules for state_dict operations and export
         self._raw_student = self.student
         self._raw_teacher = self.teacher
 
-        # Create the optimizer
         self.optimizer = resolve_optimizer(optimizer)(self.student.parameters(), lr=learning_rate)  # type: ignore
 
-        # Add storage
         self.storage = storage
         self.transition = RolloutStorage.Transition()
         self.last_student_hidden_state = None
 
-        # Distillation parameters
         self.num_learning_epochs = num_learning_epochs
         self.gradient_length = gradient_length
         self.learning_rate = learning_rate
         self.max_grad_norm = max_grad_norm
         self.use_mixed_precision = use_mixed_precision
 
-        # Warn about rollout steps not used for optimization
         total_steps = num_learning_epochs * storage.num_transitions_per_env
         if total_steps % gradient_length != 0:
             warnings.warn(
@@ -106,7 +97,6 @@ class Distillation:
                 stacklevel=2,
             )
 
-        # Initialize the loss function
         loss_fn_dict = {
             "mse": nn.functional.mse_loss,
             "huber": nn.functional.huber_loss,
@@ -120,10 +110,8 @@ class Distillation:
 
     def act(self, obs: TensorDict) -> torch.Tensor:
         """Sample actions and store transition data."""
-        # Compute the actions
         self.transition.actions = self.student(obs, stochastic_output=True).detach()
         self.transition.privileged_actions = self.teacher(obs).detach()
-        # Record the observations
         self.transition.observations = obs
         return self.transition.actions  # type: ignore
 
@@ -131,10 +119,8 @@ class Distillation:
         self, obs: TensorDict, rewards: torch.Tensor, dones: torch.Tensor, extras: dict[str, torch.Tensor]
     ) -> dict[str, torch.Tensor]:
         """Record one environment step and return per-environment values that the logger sums over each episode."""
-        # Record the rewards and dones
         self.transition.rewards = rewards
         self.transition.dones = dones
-        # Record the transition
         self.storage.add_transition(self.transition)
         self.transition.clear()
         self.student.reset(dones)
@@ -156,22 +142,17 @@ class Distillation:
             self.student.reset(hidden_state=self.last_student_hidden_state)
             self.student.detach_hidden_state()
             for batch in self.storage.generator():
-                # Optionally use mixed precision for the forward pass and loss computation
                 with torch.amp.autocast(  # type: ignore
                     device_type=torch.device(self.device).type, enabled=self.use_mixed_precision, dtype=torch.bfloat16
                 ):
-                    # Inference of the student for gradient computation
                     actions = self.student(batch.observations)
 
-                    # Behavior cloning loss
                     behavior_loss = self.loss_fn(actions, batch.privileged_actions)
 
-                # Total loss
                 loss = loss + behavior_loss
                 mean_behavior_loss += behavior_loss.item()
                 cnt += 1
 
-                # Gradient step
                 if cnt % self.gradient_length == 0:
                     self.optimizer.zero_grad()
                     loss.backward()
@@ -183,29 +164,22 @@ class Distillation:
                     self.student.detach_hidden_state()
                     loss = 0
 
-                # Reset dones
                 self.student.reset(batch.dones.view(-1))
                 self.student.detach_hidden_state(batch.dones.view(-1))
 
-        # Store the last hidden state for the next update
         self.last_student_hidden_state = self.student.get_hidden_state()
         self.student.detach_hidden_state()
 
-        # Update the normalizer
         self.student.update_normalization(self.storage.observations.flatten(0, 1))  # type: ignore
 
-        # Divide the loss by the number of updates
         mean_behavior_loss /= cnt
 
-        # Construct the loss dictionary
         loss_dict = {"behavior": mean_behavior_loss}
 
-        # Construct the stats dictionary
         stats_dict = {"Optimizer/learning_rate": self.learning_rate}
         if self.student.distribution is not None:
             stats_dict["Model/mean_policy_std"] = self.student.output_std.mean().item()
 
-        # Clear the storage
         self.storage.clear()
 
         return loss_dict, stats_dict
@@ -213,7 +187,6 @@ class Distillation:
     def train_mode(self) -> None:
         """Set train mode for the student and keep the teacher in eval mode."""
         self.student.train()
-        # Teacher is always in eval mode
         self.teacher.eval()
 
     def eval_mode(self) -> None:
@@ -238,11 +211,10 @@ class Distillation:
         """Load specified models from a saved dict."""
         if load_cfg is None:
             if any("actor_state_dict" in key for key in loaded_dict):
-                load_cfg = {"teacher": True, "iteration": False}  # Load a previous RL checkpoint
+                load_cfg = {"teacher": True, "iteration": False}
             else:
                 load_cfg = self.get_default_load_cfg()
 
-        # Load the specified models
         if load_cfg.get("student"):
             self._raw_student.load_state_dict(loaded_dict["student_state_dict"], strict=strict)
         if load_cfg.get("teacher"):
@@ -272,16 +244,13 @@ class Distillation:
     @staticmethod
     def construct_algorithm(obs: TensorDict, env: VecEnv, cfg: dict, device: str) -> Distillation:
         """Construct the distillation algorithm."""
-        # Resolve class callables and configs
         alg_class, alg_cfg = resolve_class(cfg["algorithm"])
         student_class, student_cfg = resolve_class(cfg["student"])
         teacher_class, teacher_cfg = resolve_class(cfg["teacher"])
 
-        # Resolve observation groups
         default_sets = ["student", "teacher"]
         cfg["obs_groups"] = resolve_obs_groups(obs, cfg["obs_groups"], default_sets)
 
-        # Distillation is not compatible with RND and symmetry extensions
         if alg_cfg.get("rnd_cfg") is not None:
             raise ValueError("The RND extension is not compatible with Distillation.")
         alg_cfg["rnd_cfg"] = None
@@ -289,21 +258,17 @@ class Distillation:
             raise ValueError("The symmetry extension is not compatible with Distillation.")
         alg_cfg["symmetry_cfg"] = None
 
-        # Initialize the policy
         student: MLPModel = student_class(obs, cfg["obs_groups"], "student", env.num_actions, **student_cfg).to(device)
         print(f"Student Model: {student}")
         teacher: MLPModel = teacher_class(obs, cfg["obs_groups"], "teacher", env.num_actions, **teacher_cfg).to(device)
         print(f"Teacher Model: {teacher}")
 
-        # Initialize the storage
         storage = RolloutStorage("distillation", env.num_envs, cfg["num_steps_per_env"], obs, [env.num_actions], device)
 
-        # Initialize the algorithm
         alg: Distillation = alg_class(
             student, teacher, storage, device=device, **alg_cfg, multi_gpu_cfg=cfg["multi_gpu"]
         )
 
-        # Compile the algorithm's models if requested
         alg.compile(cfg.get("torch_compile_mode"))
 
         return alg
@@ -319,5 +284,4 @@ class Distillation:
 
         This function is called after the backward pass to synchronize the gradients across all GPUs.
         """
-        # Average the gradients across all GPUs in bounded buckets
         reduce_gradients_in_buckets(self.student.parameters(), self.gpu_world_size, self.grad_reduce_bucket_mb)

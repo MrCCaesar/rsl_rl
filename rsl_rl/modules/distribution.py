@@ -162,7 +162,6 @@ class GaussianDistribution(Distribution):
         super().__init__(output_dim)
         self.std_type = std_type
 
-        # Learnable std parameters
         if std_type == "scalar":
             self.std_param = nn.Parameter(init_std * torch.ones(output_dim), requires_grad=learn_std)
         elif std_type == "log":
@@ -170,15 +169,12 @@ class GaussianDistribution(Distribution):
         else:
             raise ValueError(f"Unknown standard deviation type: {std_type}. Should be 'scalar' or 'log'.")
 
-        # Clamp the std range to ensure numerical stability and store log space range if needed
         self.std_range = list(std_range)
-        self.std_range[0] = max(self.std_range[0], 1e-6)  # Avoid zero std for numerical stability
+        self.std_range[0] = max(self.std_range[0], 1e-6)
         self.log_std_range = [float(np.log(self.std_range[0])), float(np.log(self.std_range[1]))]
 
-        # Internal torch distribution (populated by update())
         self._distribution: Normal | None = None
 
-        # Disable args validation for speedup
         Normal.set_default_validate_args(False)
 
     def update(self, mlp_output: torch.Tensor) -> None:
@@ -266,7 +262,6 @@ class HeteroscedasticGaussianDistribution(GaussianDistribution):
             std_range: Range for the standard deviation. Should be a tuple of (min, max) values for clamping.
             std_type: Parameterization of the standard deviation: "scalar" or "log".
         """
-        # Skip GaussianDistribution.__init__ to avoid creating unnecessary learnable std parameters.
         Distribution.__init__(self, output_dim)
         self.std_type = std_type
         self.init_std = init_std
@@ -274,15 +269,12 @@ class HeteroscedasticGaussianDistribution(GaussianDistribution):
         if std_type not in ("scalar", "log"):
             raise ValueError(f"Unknown standard deviation type: {std_type}. Should be 'scalar' or 'log'.")
 
-        # Clamp the std range to ensure numerical stability and store log space range if needed
         self.std_range = list(std_range)
-        self.std_range[0] = max(self.std_range[0], 1e-6)  # Avoid zero std for numerical stability
+        self.std_range[0] = max(self.std_range[0], 1e-6)
         self.log_std_range = [float(np.log(self.std_range[0])), float(np.log(self.std_range[1]))]
 
-        # Internal torch distribution (populated by update())
         self._distribution: Normal | None = None
 
-        # Disable args validation for speedup
         Normal.set_default_validate_args(False)
 
     def update(self, mlp_output: torch.Tensor) -> None:
@@ -315,7 +307,6 @@ class HeteroscedasticGaussianDistribution(GaussianDistribution):
 
     def init_mlp_weights(self, mlp: nn.Module) -> None:
         """Initialize the std head weights in the MLP."""
-        # Initialize weights and biases for the std portion of the last layer
         torch.nn.init.zeros_(mlp.output_layer.weight[self.output_dim :])  # type: ignore
         if self.std_type == "scalar":
             torch.nn.init.constant_(mlp.output_layer.bias[self.output_dim :], self.init_std)  # type: ignore
@@ -351,7 +342,6 @@ class SquashedGaussianDistribution(Distribution):
         """
         super().__init__(output_dim)
 
-        # Check action limit dimensions
         low, high = torch.broadcast_tensors(
             torch.as_tensor(action_range[0]).float(), torch.as_tensor(action_range[1]).float()
         )
@@ -360,26 +350,21 @@ class SquashedGaussianDistribution(Distribution):
                 f"Each action bound must be a scalar or a vector of length {output_dim}; got shape {tuple(low.shape)}."
             )
 
-        # Compute scaling and offset for rescaling samples
         self.register_buffer("range_scale", (high - low) / 2.0)
         self.register_buffer("range_offset", (high + low) / 2.0)
 
-        # Store standard deviation initialization and range
         self.init_std = init_std
         self.log_std_range = [float(np.log(max(std_range[0], 1e-6))), float(np.log(std_range[1]))]
 
-        # Initialize distribution parameters and cached samples
         self._mean = torch.zeros(output_dim)
         self._std = torch.full((output_dim,), init_std if init_std is not None else 1.0)
         self._pre_squash: torch.Tensor | None = None
         self._last_sample: torch.Tensor | None = None
 
-        # Disable args validation for speedup
         Normal.set_default_validate_args(False)
 
     def update(self, mlp_output: torch.Tensor) -> None:
         """Update the distribution parameters from MLP output."""
-        # Map the raw standard deviation head smoothly into the configured log range
         mean, raw_log_std = torch.unbind(mlp_output, dim=-2)
         log_std_min, log_std_max = self.log_std_range
         log_std = log_std_min + (log_std_max - log_std_min) * 0.5 * (1.0 + torch.tanh(raw_log_std))
@@ -439,13 +424,11 @@ class SquashedGaussianDistribution(Distribution):
 
     def log_prob(self, outputs: torch.Tensor) -> torch.Tensor:
         """Compute the log probability of squashed and scaled outputs, summed over the last dimension."""
-        # Undo action scaling and reuse cached pre-squash samples when available
         if outputs is self._last_sample:
             pre_squash: torch.Tensor = self._pre_squash  # type: ignore
         else:
             squashed = (outputs - self.range_offset) / self.range_scale  # type: ignore
             pre_squash = torch.atanh(squashed.clamp(-1.0 + 1e-6, 1.0 - 1e-6))
-        # Correct the Gaussian density for tanh squashing and action scaling
         log_det_tanh = 2.0 * (np.log(2.0) - pre_squash - torch.nn.functional.softplus(-2.0 * pre_squash))
         log_prob = Normal(self._mean, self._std).log_prob(pre_squash) - log_det_tanh
         return log_prob.sum(dim=-1) - torch.log(self.range_scale).expand(self.output_dim).sum()  # type: ignore
@@ -460,7 +443,6 @@ class SquashedGaussianDistribution(Distribution):
         """Initialize the std head so that the initial standard deviation equals ``init_std``."""
         if self.init_std is None:
             return
-        # Invert the bounded log standard deviation mapping to initialize the output head
         torch.nn.init.zeros_(mlp.output_layer.weight[self.output_dim :])  # type: ignore
         torch.nn.init.constant_(
             mlp.output_layer.bias[self.output_dim :],  # type: ignore
@@ -502,7 +484,6 @@ class BetaDistribution(Distribution):
         """
         super().__init__(output_dim)
 
-        # Compute scaling and offset for rescaling samples
         self.action_range = action_range
         self._range_scale = action_range[1] - action_range[0]
         self._range_offset = action_range[0]
@@ -512,7 +493,6 @@ class BetaDistribution(Distribution):
         self._alpha: torch.Tensor | None = None
         self._beta: torch.Tensor | None = None
 
-        # Disable args validation for speedup
         Beta.set_default_validate_args(False)
 
     def update(self, mlp_output: torch.Tensor) -> None:
@@ -574,7 +554,6 @@ class BetaDistribution(Distribution):
         """
         unscaled = (outputs - self._range_offset) / self._range_scale
         unscaled = unscaled.clamp(1e-6, 1.0 - 1e-6)
-        # Jacobian correction: log p(y) = log p(x) - log(scale), where y = x * scale + offset
         return (self._distribution.log_prob(unscaled) - self._log_range_scale).sum(dim=-1)  # type: ignore
 
     def kl_divergence(self, old_params: tuple[torch.Tensor, ...], new_params: tuple[torch.Tensor, ...]) -> torch.Tensor:

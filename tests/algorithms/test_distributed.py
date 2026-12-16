@@ -28,7 +28,6 @@ from tests.conftest import make_obs
 
 _GLOO_AVAILABLE = torch.distributed.is_available() and torch.distributed.is_gloo_available()
 
-# Small enough that the test models mix packed buckets and oversized slices.
 _TINY_BUCKET_BYTES = 256
 _TINY_BUCKET_MB = _TINY_BUCKET_BYTES / (1024 * 1024)
 
@@ -195,7 +194,6 @@ def _distillation_worker(rank: int, world_size: int, store_file: str, reduce_gra
         if not reduce_grads:
             alg.reduce_parameters = lambda: None  # type: ignore[method-assign]
 
-        # Behavior cloning depends on observations and teacher actions, not rewards.
         torch.manual_seed(rank + 11)
         _fill_distillation_storage(alg, make_obs(NUM_ENVS, OBS_DIM))
         alg.update()
@@ -416,7 +414,6 @@ def _sac_cuda_graph_worker(rank: int, world_size: int, store_file: str) -> None:
         for tensor in model.state_dict().values():
             _assert_close_across_ranks(tensor.float())
     _assert_close_across_ranks(alg.log_alpha.detach())
-    # Captured NCCL collectives must be released before the process group is destroyed, which otherwise hangs
     alg.release_cuda_graphs()
     torch.distributed.destroy_process_group()
 

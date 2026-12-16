@@ -94,14 +94,12 @@ class ReplayBuffer:
                 the memory limit. Only applies to CUDA devices.
             device: Device on which to store and sample transitions.
         """
-        # Replay parameters
         self.num_envs = num_envs
         self.num_slots = capacity // num_envs
         self.min_steps_per_env = min_steps_per_env
         self.max_memory_fraction = max_memory_fraction
         self.device = device
 
-        # Initialize the write cursor and storage fields
         self.num_steps = 0
         self.step = 0
         self._num_steps_tensor = torch.zeros((), dtype=torch.long, device=device)
@@ -139,11 +137,9 @@ class ReplayBuffer:
         After the first call, which allocates the storage, this method only runs device operations, so it can be
         captured in a CUDA graph. Each call must be followed by :meth:`advance`.
         """
-        # Initialize storage
         if self.observations is None:
             self._initialize_storage(transition)
 
-        # Copy the transition into the ring buffer at the device-side write cursor
         index = self._step_tensor.view(1)
         for key, value in transition.observations.items(include_nested=True, leaves_only=True):  # type: ignore
             self.observations[key].index_copy_(0, index, value.to(self.device).unsqueeze(0))  # type: ignore
@@ -154,7 +150,6 @@ class ReplayBuffer:
         self.dones.index_copy_(0, index, transition.dones.to(self.device).unsqueeze(0))  # type: ignore
         self.terminated.index_copy_(0, index, transition.terminated.to(self.device).unsqueeze(0))  # type: ignore
 
-        # Advance the device-side write cursor
         self._step_tensor.copy_((self._step_tensor + 1) % self.num_slots)
         self._num_steps_tensor.copy_((self._num_steps_tensor + 1).clamp(max=self.num_slots))
 
@@ -193,13 +188,11 @@ class ReplayBuffer:
         if self.num_steps == 0:
             raise RuntimeError("Cannot sample empty replay.")
 
-        # Sample anchor steps and environments independently
         num_steps = self._num_steps_tensor
         anchor = (torch.rand(batch_size, device=self.device) * num_steps).long()
         env_ids = torch.randint(self.num_envs, (batch_size,), device=self.device)
         oldest = (self._step_tensor - num_steps) % self.num_slots
 
-        # Compute the indices of sampled windows and their validity masks
         if length == 1:
             indices = ((oldest + anchor) % self.num_slots)[:, None]
             valid = torch.ones_like(indices, dtype=torch.bool)
@@ -209,7 +202,6 @@ class ReplayBuffer:
             valid = offsets < num_steps
             indices = (oldest + torch.minimum(offsets, num_steps - 1)) % self.num_slots
 
-            # Stop at episode boundaries and repeat the last valid transition at invalid positions
             dones = self.dones[indices, env_ids[:, None]]  # type: ignore
             alive = torch.cumprod((~dones[:, :-1]).long(), dim=1).bool()
             valid[:, 1:] &= alive
@@ -218,7 +210,6 @@ class ReplayBuffer:
         first = indices[:, 0]
         last = indices[:, -1]
 
-        # Construct the batch using the first and last valid transitions of each window
         return ReplayBuffer.Batch(
             observations=self.observations[first, env_ids],  # type: ignore
             actions=self.actions[first, env_ids],  # type: ignore
@@ -230,7 +221,6 @@ class ReplayBuffer:
 
     def _initialize_storage(self, transition: ReplayBuffer.Transition) -> None:
         """Allocate replay tensors using the shapes and dtypes of the first transition."""
-        # Limit capacity to the configured fraction of free GPU memory
         if self.max_memory_fraction is not None and torch.device(self.device).type == "cuda":
             free_memory, _ = torch.cuda.mem_get_info(torch.device(self.device))
             bytes_per_step = sum(
@@ -252,11 +242,9 @@ class ReplayBuffer:
                 )
                 self.num_slots = num_affordable_steps
 
-        # Ensure the minimum replay window still fits
         if self.num_slots < self.min_steps_per_env:
             raise ValueError(f"Replay capacity must hold at least {self.min_steps_per_env} steps per environment.")
 
-        # Allocate mutable tensors even when collection runs under inference mode
         with torch.inference_mode(False):
             self.observations = TensorDict(
                 {

@@ -58,11 +58,9 @@ class TestIntrinsicReward:
         rnd, obs = _make_rnd(weight=1.0)
         rnd.train()
 
-        # Measure initial intrinsic reward
         with torch.no_grad():
             initial_reward = rnd.get_intrinsic_reward(obs).mean().item()
 
-        # Train predictor to match target using the module's own loss/optimizer
         for _ in range(200):
             rnd.optimizer.zero_grad()
             loss = rnd.compute_loss(obs)
@@ -70,7 +68,6 @@ class TestIntrinsicReward:
             rnd.optimizer.step()
 
         with torch.no_grad():
-            # Reset counter to avoid schedule interference
             rnd.update_counter = 0
             final_reward = rnd.get_intrinsic_reward(obs).mean().item()
 
@@ -132,9 +129,7 @@ class TestPredictorLoss:
         predictor_after = list(rnd.predictor.parameters())
         target_after = list(rnd.target.parameters())
 
-        # Predictor should have changed on at least one parameter
         assert any(not torch.equal(a, b) for a, b in zip(predictor_before, predictor_after))
-        # Target must not have moved
         for a, b in zip(target_before, target_after):
             assert torch.equal(a, b)
 
@@ -163,7 +158,6 @@ class TestWeightSchedules:
         )
         rnd.train()
 
-        # Steps 1-4 should use initial weight
         for _ in range(4):
             rnd.get_intrinsic_reward(obs)
 
@@ -200,24 +194,20 @@ class TestWeightSchedules:
         )
         rnd.train()
 
-        # Before initial_step
-        rnd.get_intrinsic_reward(obs)  # step=1
+        rnd.get_intrinsic_reward(obs)
         assert rnd.weight == initial_weight
 
-        # At initial_step
-        rnd.get_intrinsic_reward(obs)  # step=2
+        rnd.get_intrinsic_reward(obs)
         assert rnd.weight == initial_weight
 
-        # Midpoint: step=4, progress = (4-2)/(6-2) = 0.5
-        rnd.get_intrinsic_reward(obs)  # step=3
-        rnd.get_intrinsic_reward(obs)  # step=4
+        rnd.get_intrinsic_reward(obs)
+        rnd.get_intrinsic_reward(obs)
         progress = (4 - initial_step) / (final_step - initial_step)
         expected_mid = initial_weight + (final_value - initial_weight) * progress
         assert abs(rnd.weight - expected_mid) < 1e-6, f"Expected {expected_mid}, got {rnd.weight}"
 
-        # At final_step
-        rnd.get_intrinsic_reward(obs)  # step=5
-        rnd.get_intrinsic_reward(obs)  # step=6
+        rnd.get_intrinsic_reward(obs)
+        rnd.get_intrinsic_reward(obs)
         assert abs(rnd.weight - final_value) < 1e-6
 
     def test_linear_schedule_past_final_step(self) -> None:
@@ -265,6 +255,5 @@ class TestResolveRndConfig:
         for _ in range(5):
             rnd.get_intrinsic_reward(obs)
             weights.append(rnd.weight)
-        # The schedule halves the weight (1.0 -> 0.5 before scaling), so it must decrease, not jump up
         assert all(abs(w - 0.02) < 1e-9 for w in weights[:2])
         assert all(abs(w - 0.01) < 1e-9 for w in weights[2:])

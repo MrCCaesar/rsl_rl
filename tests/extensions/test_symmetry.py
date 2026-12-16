@@ -211,7 +211,6 @@ class TestComputeLoss:
         sym = Symmetry(env=None, data_augmentation_func=_negate_augmentation, use_mirror_loss=True)
         batch = _make_batch()
 
-        # Replace the actor with a deterministic odd function: f(x) = W x (no bias)
         weight = torch.randn(NUM_ACTIONS, OBS_DIM)
 
         def odd_actor(obs: TensorDict) -> torch.Tensor:

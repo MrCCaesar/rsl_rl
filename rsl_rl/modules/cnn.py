@@ -55,15 +55,12 @@ class CNN(nn.Sequential):
         """
         super().__init__()
 
-        # Resolve activation function
         activation_function = resolve_nn_activation(activation)
 
-        # Create layers sequentially
         layers = []
         last_channels = input_channels
         last_dim = input_dim
         for idx in range(len(output_channels)):
-            # Get parameters for the current layer
             k = get_param(kernel_size, idx)
             s = get_param(stride, idx)
             d = get_param(dilation, idx)
@@ -73,7 +70,6 @@ class CNN(nn.Sequential):
                 else (0, 0)
             )
 
-            # Append convolutional layer
             layers.append(
                 nn.Conv2d(
                     in_channels=last_channels,
@@ -86,7 +82,6 @@ class CNN(nn.Sequential):
                 )
             )
 
-            # Append normalization layer if specified
             n = get_param(norm, idx)
             if n == "none":
                 pass
@@ -100,18 +95,14 @@ class CNN(nn.Sequential):
                     f"Unsupported normalization type: {n}. Supported types are 'none', 'batch', and 'layer'."
                 )
 
-            # Append activation function
             layers.append(activation_function)
 
-            # Apply max pooling if specified
             if get_param(max_pool, idx):
                 layers.append(nn.MaxPool2d(kernel_size=3, stride=2, padding=1))
 
-            # Update last channels and dimensions
             last_channels = output_channels[idx]
             last_dim = _compute_output_dim(last_dim, k, s, d, p, is_max_pool=get_param(max_pool, idx))
 
-        # Apply global pooling if specified
         if global_pool == "none":
             pass
         elif global_pool == "max":
@@ -125,15 +116,12 @@ class CNN(nn.Sequential):
                 f"Unsupported global pooling type: {global_pool}. Supported types are 'none', 'max', and 'avg'."
             )
 
-        # Apply flattening if specified
         if flatten:
             layers.append(nn.Flatten(start_dim=1))
 
-        # Store final output dimension
         self._output_channels = last_channels if not flatten else None
         self._output_dim = last_dim if not flatten else last_channels * last_dim[0] * last_dim[1]
 
-        # Register the layers
         for idx, layer in enumerate(layers):
             self.add_module(f"{idx}", layer)
 

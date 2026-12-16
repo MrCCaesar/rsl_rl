@@ -18,7 +18,6 @@ class DistillationRunner(OnPolicyRunner):
 
     def learn(self, num_learning_iterations: int, init_at_random_ep_len: bool = False) -> None:
         """Run the learning loop after validating that the teacher model is loaded."""
-        # Check if teacher is loaded
         if not self.alg.teacher_loaded:
             raise ValueError("Teacher model parameters not loaded. Please load a teacher model to distill.")
 

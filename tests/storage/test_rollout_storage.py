@@ -42,7 +42,6 @@ def _fill_with_identifiable_data(storage: RolloutStorage, obs: TensorDict) -> di
         t = RolloutStorage.Transition()
         t.observations = obs
         t.hidden_states = (None, None)
-        # Use step-based values so each transition is identifiable
         t.actions = torch.full((NUM_ENVS, NUM_ACTIONS), float(step))
         t.values = torch.full((NUM_ENVS, 1), float(step) * 10)
         t.actions_log_prob = torch.full((NUM_ENVS,), float(step) * 0.1)
@@ -59,7 +58,6 @@ def _fill_with_identifiable_data(storage: RolloutStorage, obs: TensorDict) -> di
             "rewards": t.rewards.clone(),
         }
 
-    # Set returns and advantages for mini-batch testing
     storage.returns = torch.randn_like(storage.returns)
     storage.advantages = torch.randn_like(storage.advantages)
 
@@ -90,7 +88,6 @@ class TestMiniBatchGenerator:
         expected_count = num_mini_batches * mini_batch_size
         assert collected.shape[0] == expected_count
 
-        # Check all unique action values from the stored transitions appear
         flat_stored = storage.actions.flatten(0, 1)
         for val in flat_stored[:expected_count]:
             assert torch.any(torch.all(collected == val.unsqueeze(0), dim=-1))
@@ -112,10 +109,7 @@ class TestMiniBatchGenerator:
         _fill_with_identifiable_data(storage, obs)
 
         for batch in storage.mini_batch_generator(2, num_epochs=1):
-            # actions and values should be from the same transitions
-            # We stored actions = step, values = step * 10
-            # So values / 10 should approximately equal actions (for each step)
-            action_ids = batch.actions[:, 0]  # All actions in a step are the same value
+            action_ids = batch.actions[:, 0]
             value_ids = batch.values[:, 0] / 10.0
             assert torch.allclose(action_ids, value_ids, atol=1e-5), (
                 "Actions and values should index the same transitions"
@@ -149,9 +143,7 @@ class TestRecurrentMiniBatchGenerator:
 
         mini_batch_size = NUM_ENVS // 2
         batches = list(storage.recurrent_mini_batch_generator(2, num_epochs=1))
-        # Batch 0 covers envs [0..2]: env 0 has 2 trajectories, envs 1-2 have 1 each → 4 total
         assert batches[0].observations["policy"].shape[1] == mini_batch_size + 1
-        # Batch 1 covers envs [3..5]: no dones → 3 trajectories (one each)
         assert batches[1].observations["policy"].shape[1] == mini_batch_size
 
     def test_obs_and_actions_refer_to_same_env_slice(self) -> None:
@@ -180,8 +172,8 @@ class TestRecurrentMiniBatchGenerator:
         storage.advantages = torch.randn_like(storage.advantages)
 
         for batch in storage.recurrent_mini_batch_generator(2, num_epochs=1):
-            obs_vals = batch.observations["policy"]  # [time, num_trajs, obs_dim]
-            masks = batch.masks  # [time, num_trajs]
+            obs_vals = batch.observations["policy"]
+            masks = batch.masks
             obs_env_ids = set(obs_vals[masks][:, 0].unique().long().tolist())
 
             action_env_ids = set(batch.actions[0, :, 0].unique().long().tolist())
@@ -225,8 +217,6 @@ class TestRecurrentMiniBatchGenerator:
 
         batches = list(storage.recurrent_mini_batch_generator(2, num_epochs=1))
 
-        # Batch 0 covers envs [0,1,2]. Env 0 has 2 trajectories (start at step 0, restart at step 4).
-        # Trajectory order from boolean indexing: env0-start0, env0-start4, env1-start0, env2-start0
         h0 = batches[0].hidden_states[0]
         assert h0 is not None
         assert h0.shape[1] == 4, f"Expected 4 trajectories, got {h0.shape[1]}"
@@ -235,7 +225,6 @@ class TestRecurrentMiniBatchGenerator:
             f"Env 0 second trajectory should start with step-{done_step + 1} hidden state"
         )
 
-        # Batch 1 covers envs [3,4,5]. No dones → all hidden states from step 0.
         h1 = batches[1].hidden_states[0]
         assert h1 is not None
         assert torch.allclose(h1, torch.zeros_like(h1)), "Envs without dones should all have step-0 hidden states"
@@ -301,7 +290,6 @@ class TestStorageClear:
         storage.clear()
         assert storage.step == 0
 
-        # Should not raise
         t = RolloutStorage.Transition()
         t.observations = obs
         t.hidden_states = (None, None)

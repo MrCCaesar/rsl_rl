@@ -62,7 +62,6 @@ class EmpiricalNormalization(nn.Module):
         mean_x = torch.mean(x, dim=0, keepdim=True)
 
         if torch.distributed.is_initialized():
-            # Compute the global mean first, then combine the local variances around that mean
             local_mean_x = mean_x
             torch.distributed.all_reduce(count_x)
             mean_sum_x = mean_x * x.shape[0]
@@ -127,12 +126,9 @@ class EmpiricalDiscountedVariationNormalization(nn.Module):
     def forward(self, rew: torch.Tensor) -> torch.Tensor:
         """Normalize rewards using the running std of discounted returns."""
         if self.training:
-            # Update discounted rewards
             avg = self.disc_avg.update(rew)
-            # Update moments from discounted rewards
             self.emp_norm.update(avg)
 
-        # Normalize rewards with the empirical std
         if self.emp_norm._std > 0:  # type: ignore
             return rew / self.emp_norm._std  # type: ignore
         else:

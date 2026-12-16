@@ -113,7 +113,6 @@ class TestObsGroupConcatenation:
         model = MLPModel(obs, obs_groups, "actor", 1, hidden_dims=[8])
 
         latent = model.get_latent(obs)
-        # First 3 dims should be 1.0 (group_a), next 4 should be 2.0 (group_b)
         assert torch.allclose(latent[:, :3], torch.ones(2, 3))
         assert torch.allclose(latent[:, 3:], torch.ones(2, 4) * 2)
 

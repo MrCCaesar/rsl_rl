@@ -10,7 +10,6 @@ import pytest
 from rsl_rl.utils import resolve_callable
 
 
-# Test fixtures - nested class for testing nested attribute resolution
 class OuterClass:
     """Outer class for testing nested attribute resolution."""
 
@@ -94,7 +93,6 @@ class TestResolveCallableDotFormat:
 
     def test_dot_format_nested(self) -> None:
         """Should resolve 'module.Outer.Inner' nested format."""
-        # This tests the progressive module path splitting
         result = resolve_callable("tests.utils.test_resolve_callable.OuterClass.InnerClass")
         assert result is OuterClass.InnerClass
 

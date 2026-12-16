@@ -118,31 +118,24 @@ def resolve_callable(callable_or_name: type | Callable | str) -> Callable:
         AttributeError: If the attribute cannot be found in the module.
         ValueError: If a simple name cannot be found in rsl_rl packages.
     """
-    # Already a callable - return directly
     if callable(callable_or_name):
         return callable_or_name
 
-    # Must be a string at this point
     if not isinstance(callable_or_name, str):
         raise TypeError(f"Expected callable or string, got {type(callable_or_name)}")
 
-    # Handle qualified name with colon separator (e.g., "module.path:Attr.Nested")
     if ":" in callable_or_name:
         module_path, attr_path = callable_or_name.rsplit(":", 1)
-        # Try to import the module
         module = importlib.import_module(module_path)
-        # Try to get the attribute
         obj = module
         for attr in attr_path.split("."):
             obj = getattr(obj, attr)
         return obj  # type: ignore
 
-    # Handle qualified name with dot separator (e.g., "module.path.ClassName")
     if "." in callable_or_name:
         parts = callable_or_name.split(".")
         module_found = False
         for i in range(len(parts) - 1, 0, -1):
-            # Try to import the module with the first i parts
             module_path = ".".join(parts[:i])
             attr_parts = parts[i:]
             try:
@@ -150,7 +143,6 @@ def resolve_callable(callable_or_name: type | Callable | str) -> Callable:
             except ModuleNotFoundError:
                 continue
             module_found = True
-            # Once a module is found, try to get the attribute
             obj = module
             try:
                 for attr in attr_parts:
@@ -163,13 +155,11 @@ def resolve_callable(callable_or_name: type | Callable | str) -> Callable:
         else:
             raise ImportError(f"Could not resolve '{callable_or_name}': no valid module.attr split found")
 
-    # Simple name - look for it in rsl_rl
     for _, module_name, _ in pkgutil.iter_modules(rsl_rl.__path__, "rsl_rl."):
         module = importlib.import_module(module_name)
         if hasattr(module, callable_or_name):
             return getattr(module, callable_or_name)
 
-    # Raise error if no approach worked
     raise ValueError(
         f"Could not resolve '{callable_or_name}'. Use qualified name like 'module.path:ClassName' "
         f"or pass the class directly."
@@ -230,19 +220,15 @@ def resolve_obs_groups(
         ValueError: If any observation set contains an observation term that is not present in the observations.
         ValueError: If a default observation set cannot be resolved according to the rules above.
     """
-    # Check if obs_groups dictionary is empty
     if len(obs_groups) == 0:
         warnings.warn(
             "The observation configuration dictionary 'obs_groups' is empty and thus likely not configured. Consider"
             " configuring the 'obs_groups' dictionary explicitly"
         )
     else:
-        # Check all observation sets for valid observation groups
         for set_name, groups in obs_groups.items():
-            # Check if the list is empty
             if len(groups) == 0:
                 raise ValueError(f"The '{set_name}' key in the 'obs_groups' dictionary can not be an empty list.")
-            # Check groups exist inside the observations from the environment
             for group in groups:
                 if group not in obs:
                     raise ValueError(
@@ -250,7 +236,6 @@ def resolve_obs_groups(
                         f" environment. Available observations from the environment: {list(obs.keys())}"
                     )
 
-    # Fill missing observation sets
     for default_set_name in default_sets:
         if default_set_name not in obs_groups:
             if default_set_name in obs:
@@ -277,7 +262,6 @@ def resolve_obs_groups(
                     f" 'obs_groups' dictionary correctly."
                 )
 
-    # Print the final parsed observation sets
     print("-" * 80)
     print("Resolved observation sets: ")
     for set_name, groups in obs_groups.items():
@@ -373,7 +357,6 @@ class CudaGraphCallable:
         """Run an eager warm-up call or replay the captured graph with new inputs."""
         with torch.cuda.device(self._stream.device):
             if self.graph is None and self.num_calls < self.num_warmup:
-                # Run eager warm-up calls on the capture stream before recording the graph
                 self.num_calls += 1
                 self._stream.wait_stream(torch.cuda.current_stream())
                 with torch.cuda.stream(self._stream):
@@ -381,7 +364,6 @@ class CudaGraphCallable:
                 torch.cuda.current_stream().wait_stream(self._stream)
                 return outputs
             if self.graph is None:
-                # Capture the function using inputs with fixed memory addresses
                 self._static_args = tuple(arg.clone() for arg in args)
                 self.graph = torch.cuda.CUDAGraph()
                 with torch.inference_mode(False):
@@ -389,11 +371,9 @@ class CudaGraphCallable:
                 with torch.cuda.graph(self.graph, stream=self._stream):
                     self._static_outputs = self.fn(*self._static_args)
             else:
-                # Copy new inputs into the buffers referenced by the captured graph
                 for static, arg in zip(self._static_args, args):
                     static.copy_(arg)
 
-            # Replay the graph and return independent copies of its outputs
             self.graph.replay()
             return {key: value.clone() for key, value in self._static_outputs.items()}
 
@@ -417,7 +397,6 @@ def reduce_gradients_in_buckets(params: Iterable[torch.nn.Parameter], world_size
     while start < len(grads):
         nbytes = grads[start].numel() * grads[start].element_size()
         if nbytes > bucket_bytes:
-            # A single gradient larger than the bucket is reduced in contiguous slices
             flat_grad = grads[start]
             chunk_numel = max(1, bucket_bytes // flat_grad.element_size())
             for offset in range(0, flat_grad.numel(), chunk_numel):
@@ -430,7 +409,6 @@ def reduce_gradients_in_buckets(params: Iterable[torch.nn.Parameter], world_size
         filled_bytes = 0
         end = start
         while end < len(grads):
-            # A smaller gradient is packed with others until the bucket is full
             grad_bytes = grads[end].numel() * grads[end].element_size()
             if filled_bytes + grad_bytes > bucket_bytes:
                 break
@@ -470,50 +448,33 @@ def split_and_pad_trajectories(
     """
     dones = dones.clone()
     dones[-1] = 1
-    # Permute the buffers to have the order (num_envs, num_transitions_per_env, ...) for correct reshaping
     flat_dones = dones.transpose(1, 0).reshape(-1, 1)
-    # Get length of trajectory by counting the number of successive not done elements
     done_indices = torch.cat((flat_dones.new_tensor([-1], dtype=torch.int64), flat_dones.nonzero()[:, 0]))
     trajectory_lengths = done_indices[1:] - done_indices[:-1]
     trajectory_lengths_list = trajectory_lengths.tolist()
-    # Extract the individual trajectories
     if isinstance(tensor, TensorDict):
         padded_trajectories = {}
         for k, v in tensor.items():
-            # Split the tensor into trajectories
             trajectories = torch.split(v.transpose(1, 0).flatten(0, 1), trajectory_lengths_list)
-            # Add at least one full length trajectory
             trajectories = (*trajectories, torch.zeros(v.shape[0], *v.shape[2:], device=v.device))
-            # Pad the trajectories to the length of the longest trajectory
             padded_trajectories[k] = torch.nn.utils.rnn.pad_sequence(trajectories)  # type: ignore
-            # Remove the added trajectory
             padded_trajectories[k] = padded_trajectories[k][:, :-1]
         padded_trajectories = TensorDict(
             padded_trajectories, batch_size=[tensor.batch_size[0], len(trajectory_lengths_list)], device=tensor.device
         )
     else:
-        # Split the tensor into trajectories
         trajectories = torch.split(tensor.transpose(1, 0).flatten(0, 1), trajectory_lengths_list)
-        # Add at least one full length trajectory
         trajectories = (*trajectories, torch.zeros(tensor.shape[0], *tensor.shape[2:], device=tensor.device))
-        # Pad the trajectories to the length of the longest trajectory
         padded_trajectories = torch.nn.utils.rnn.pad_sequence(trajectories)  # type: ignore
-        # Remove the added trajectory
         padded_trajectories = padded_trajectories[:, :-1]
-    # Create masks for the valid parts of the trajectories
     trajectory_masks = trajectory_lengths > torch.arange(0, tensor.shape[0], device=tensor.device).unsqueeze(1)
     return padded_trajectories, trajectory_masks
 
 
 def unpad_trajectories(trajectories: torch.Tensor | TensorDict, masks: torch.Tensor) -> torch.Tensor | TensorDict:
     """Do the inverse operation of `split_and_pad_trajectories()`."""
-    # Select valid steps and flatten to sequence of valid steps
     valid_steps = trajectories.transpose(1, 0)[masks.transpose(1, 0)]
-    # Reshape back to original dimensions
     if isinstance(trajectories, TensorDict):
-        # TensorDict.view() only modifies the batch size.
-        # We reshape [valid_steps] -> [number of envs, time] and then transpose back to [time, number of envs]
         return valid_steps.view(-1, trajectories.shape[0]).transpose(1, 0)
     else:
-        # For standard Tensors, we must explicitly handle feature dimensions in view()
         return valid_steps.view(-1, trajectories.shape[0], *trajectories.shape[2:]).transpose(1, 0)

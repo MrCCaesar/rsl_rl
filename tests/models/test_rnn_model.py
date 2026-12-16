@@ -65,11 +65,9 @@ class TestHiddenStateReset:
         """reset(dones) should zero the hidden state of done envs, preserving others."""
         model, obs = _make_rnn_model(rnn_type=rnn_type)
 
-        # Run a step to initialize hidden state
         model(obs)
         assert model.get_hidden_state() is not None
 
-        # Save state of env 1 before reset
         if rnn_type == "lstm":
             h_before, _c_before = model.get_hidden_state()
             h1_before = h_before[:, 1, :].clone()
@@ -77,17 +75,14 @@ class TestHiddenStateReset:
             h_before = model.get_hidden_state()
             h1_before = h_before[:, 1, :].clone()
 
-        # Mark env 0 as done, env 1 as not done
         dones = torch.zeros(NUM_ENVS)
         dones[0] = 1.0
         model.reset(dones)
 
         if rnn_type == "lstm":
             h_after, c_after = model.get_hidden_state()
-            # Env 0 should be zeroed
             assert torch.all(h_after[:, 0, :] == 0)
             assert torch.all(c_after[:, 0, :] == 0)
-            # Env 1 should be preserved
             assert torch.allclose(h_after[:, 1, :], h1_before)
         else:
             h_after = model.get_hidden_state()
@@ -154,11 +149,9 @@ class TestSequentialConsistency:
         """Running multiple steps should change the output compared to a fresh model."""
         model, obs = _make_rnn_model(rnn_type=rnn_type)
 
-        # Fresh output
         output_fresh = model(obs).detach().clone()
         model.reset()
 
-        # Run 3 steps to accumulate hidden state
         for _ in range(3):
             model(obs)
         output_with_context = model(obs).detach()
@@ -172,14 +165,11 @@ class TestSequentialConsistency:
         """After reset(), output should match a fresh start."""
         model, obs = _make_rnn_model(rnn_type=rnn_type)
 
-        # Fresh output
         output_fresh = model(obs).detach().clone()
 
-        # Accumulate context
         for _ in range(5):
             model(obs)
 
-        # Reset and check
         model.reset()
         output_after_reset = model(obs).detach()
 

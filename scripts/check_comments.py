@@ -46,7 +46,12 @@ def _license_lines(file: TextIO) -> range:
             continue
         header = [text.rstrip("\n"), *(file.readline().rstrip("\n") for _ in LICENSE_HEADER[1:])]
         if header == LICENSE_HEADER:
-            return range(number, number + len(header))
+            end = number + len(header)
+            for line in file:
+                if line.strip() and not line.startswith("# Copyright (c) "):
+                    break
+                end += 1
+            return range(number, end)
         break
     return range(0)
 

@@ -45,13 +45,10 @@ class MLP(nn.Sequential):
         """
         super().__init__()
 
-        # Resolve activation functions
         activation_mod = resolve_nn_activation(activation)
         last_activation_mod = resolve_nn_activation(last_activation) if last_activation is not None else None
-        # Resolve number of hidden dims if they are -1
         hidden_dims_processed = [input_dim if dim == -1 else dim for dim in hidden_dims]
 
-        # Create layers sequentially
         layers = []
         layers.append(nn.Linear(input_dim, hidden_dims_processed[0]))
         layers.append(activation_mod)
@@ -60,21 +57,16 @@ class MLP(nn.Sequential):
             layers.append(nn.Linear(hidden_dims_processed[layer_index], hidden_dims_processed[layer_index + 1]))
             layers.append(activation_mod)
 
-        # Add last layer
         if isinstance(output_dim, int):
             layers.append(nn.Linear(hidden_dims_processed[-1], output_dim))
         else:
-            # Compute the total output dimension
             total_out_dim = reduce(lambda x, y: x * y, output_dim)
-            # Add a layer to reshape the output to the desired shape
             layers.append(nn.Linear(hidden_dims_processed[-1], total_out_dim))
             layers.append(nn.Unflatten(dim=-1, unflattened_size=output_dim))
 
-        # Add last activation function if specified
         if last_activation_mod is not None:
             layers.append(last_activation_mod)
 
-        # Register the layers
         for idx, layer in enumerate(layers):
             self.add_module(f"{idx}", layer)
 
@@ -132,11 +124,9 @@ class ResidualMLP(nn.Module):
         """
         super().__init__()
 
-        # Resolve the output shape and flattened output dimension
         self.output_shape = (output_dim,) if isinstance(output_dim, int) else tuple(output_dim)
         total_out_dim = reduce(lambda x, y: x * y, self.output_shape)
 
-        # Create the input embedding, residual blocks, and output projection
         self.input_norm = nn.BatchNorm1d(input_dim, momentum=batch_norm_momentum)
         self.input_layer = nn.Linear(input_dim, hidden_dim, bias=False)
         self.blocks = nn.ModuleList([
@@ -145,7 +135,6 @@ class ResidualMLP(nn.Module):
         self.output_norm = nn.RMSNorm(hidden_dim, eps=1e-6)
         self.output_layer = nn.Linear(hidden_dim, total_out_dim)
 
-        # Initialize linear weights and normalize the network parameters
         for module in self.modules():
             if isinstance(module, nn.Linear):
                 nn.init.orthogonal_(module.weight, gain=1.0)
@@ -155,19 +144,16 @@ class ResidualMLP(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Forward pass of the residual MLP."""
-        # Flatten leading dimensions for batch normalization
         batch_shape = x.shape[:-1]
         x = x.flatten(0, -2)
 
-        # Apply the input layer and residual blocks
         x = self.input_layer(self.input_norm(x))
         for block in self.blocks:
             x = block(x)
 
-        # Project the output and restore its leading dimensions
         if torch.jit.is_scripting():  # type: ignore
             x = self.output_norm(x)
-        elif torch.onnx.is_in_onnx_export():  # Compute manually since ONNX does not support RMSNorm
+        elif torch.onnx.is_in_onnx_export():
             x = x * torch.rsqrt(x.square().mean(dim=-1, keepdim=True) + self.output_norm.eps)  # type: ignore
             x = x * self.output_norm.weight
         else:
@@ -180,16 +166,13 @@ class ResidualMLP(nn.Module):
         """Project weights onto the unit sphere and rescale normalization parameters."""
         for module in self.modules():
             if isinstance(module, nn.Linear):
-                # Normalize each row of the weight matrix
                 module.weight.copy_(torch.nn.functional.normalize(module.weight, dim=-1, eps=1e-8))
             elif isinstance(module, nn.BatchNorm1d):
-                # Normalize the scale and bias jointly to preserve their relative magnitudes
                 squared_norm = module.weight.square().sum() + module.bias.square().sum()
                 factor = math.sqrt(module.weight.shape[-1]) * torch.rsqrt(squared_norm + 1e-8)
                 module.weight.mul_(factor)
                 module.bias.mul_(factor)
             elif isinstance(module, nn.RMSNorm):
-                # Rescale the RMS normalization weights to the square root of the feature dimension
                 factor = math.sqrt(module.weight.shape[-1]) * torch.rsqrt(module.weight.square().sum() + 1e-8)
                 module.weight.mul_(factor)
 

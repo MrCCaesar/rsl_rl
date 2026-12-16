@@ -57,7 +57,6 @@ class SAC:
         actor: MLPModel,
         critics: list[QMLPModel | QCNNModel],
         storage: ReplayBuffer,
-        # Update parameters
         num_updates: int = 16,
         batch_size: int = 2048,
         num_return_steps: int = 3,
@@ -65,44 +64,34 @@ class SAC:
         tau: float = 0.01,
         actor_update_interval: int = 2,
         num_warmup_transitions: int = 100_000,
-        # Optimizer parameters
         actor_learning_rate: float = 0.0003,
         critic_learning_rate: float = 0.0003,
         alpha_learning_rate: float = 0.0003,
         max_grad_norm: float | None = None,
         optimizer: str = "adam",
         weight_decay: float = 0.0,
-        # Entropy parameters
         init_alpha: float = 0.01,
         target_entropy: float | None = None,
         target_entropy_std: float | None = 0.15,
-        # Critic loss parameters
         critic_loss_type: str = "categorical",
         num_bins: int = 101,
         value_range: tuple[float, float] = (-5.0, 5.0),
-        # Reward normalization parameters
         reward_normalization: bool = True,
         reward_normalization_max_return: float = 5.0,
-        # Exploration parameters
         exploration_type: str = "held",
         noise_repeat_exponent: float = 2.0,
         max_noise_repeat_steps: int = 16,
-        # Learning rate schedule parameters
         learning_rate_schedule: str = "constant",
         final_learning_rate_ratio: float = 0.5,
         num_schedule_updates: int | None = None,
-        # Execution parameters
         use_mixed_precision: bool = False,
         use_cuda_graph: bool = False,
         device: str = "cpu",
-        # Symmetry parameters
         symmetry_cfg: dict | None = None,
-        # Distributed training parameters
         multi_gpu_cfg: dict | None = None,
         grad_reduce_bucket_mb: float = 25,
     ) -> None:
         """Initialize the algorithm with models, storage, and optimization settings."""
-        # Validate configuration
         if actor.is_recurrent or any(critic.is_recurrent for critic in critics):
             raise ValueError("SAC does not yet support recurrent models.")
         if not isinstance(actor.distribution, SquashedGaussianDistribution):
@@ -122,12 +111,10 @@ class SAC:
         if multi_gpu_cfg is not None and use_cuda_graph and dist.get_backend() != "nccl":
             raise ValueError("Distributed SAC can only capture CUDA graphs with the NCCL backend.")
 
-        # Device-related parameters
         self.device = device
         self.use_cuda_graph = use_cuda_graph
         self.is_multi_gpu = multi_gpu_cfg is not None
 
-        # Multi-GPU parameters
         if multi_gpu_cfg is not None:
             self.gpu_global_rank = multi_gpu_cfg["global_rank"]
             self.gpu_world_size = multi_gpu_cfg["world_size"]
@@ -136,19 +123,15 @@ class SAC:
             self.gpu_world_size = 1
         self.grad_reduce_bucket_mb = grad_reduce_bucket_mb
 
-        # Symmetry extension
         self.symmetry = Symmetry(**symmetry_cfg) if symmetry_cfg is not None else None
 
-        # SAC components
         self.actor = actor.to(self.device)
         self.critics = nn.ModuleList(critics).to(self.device)
         self.target_critics = copy.deepcopy(self.critics).requires_grad_(False)
 
-        # Handles to the uncompiled modules for state_dict operations and export
         self._raw_actor = self.actor
         self._raw_critics = self.critics
 
-        # Initialize the entropy temperature and create the optimizers
         self.log_alpha = torch.tensor(math.log(init_alpha), device=self.device, requires_grad=True)
         optimizer_class = resolve_optimizer(optimizer)
         self.actor_optimizer = optimizer_class(
@@ -160,11 +143,9 @@ class SAC:
         self.alpha_optimizer = torch.optim.Adam([self.log_alpha], lr=alpha_learning_rate)
         self.learning_rate = critic_learning_rate
 
-        # Add storage
         self.storage = storage
         self.transition = ReplayBuffer.Transition()
 
-        # SAC parameters
         self.num_updates = num_updates
         self.batch_size = batch_size
         self.num_return_steps = num_return_steps
@@ -176,20 +157,17 @@ class SAC:
         self.max_grad_norm = max_grad_norm
         self.use_mixed_precision = use_mixed_precision
 
-        # Entropy parameters
         self.target_entropy = -float(actor.distribution.output_dim) if target_entropy is None else target_entropy
         if target_entropy is None and target_entropy_std is not None:
             self.target_entropy = (
                 0.5 * actor.distribution.output_dim * math.log(2 * math.pi * math.e * target_entropy_std**2)
             )
 
-        # Categorical critic parameters
         self.critic_loss_type = critic_loss_type
         self.num_bins = num_bins
         self.value_range = value_range
         self._bin_values = torch.linspace(*value_range, num_bins, device=self.device)
 
-        # Reward normalization
         self.reward_normalization = reward_normalization
         self.reward_normalization_max_return = reward_normalization_max_return
         self._return_normalizer = EmpiricalNormalization(1, eps=0.0).to(self.device)
@@ -199,7 +177,6 @@ class SAC:
         )
         self._max_abs_return = torch.zeros((), device=self.device)
 
-        # Exploration parameters
         self.exploration_type = exploration_type
         repeats = torch.arange(1, max_noise_repeat_steps + 1, dtype=torch.float, device=self.device)
         self._noise_repeat_cdf = torch.cumsum(repeats**-noise_repeat_exponent, dim=0)
@@ -207,18 +184,15 @@ class SAC:
         self._noise = torch.zeros(storage.num_envs, actor.distribution.output_dim, device=self.device)
         self._noise_steps_left = torch.zeros(storage.num_envs, dtype=torch.long, device=self.device)
 
-        # Collect batch normalization layers
         self._actor_batch_norms = _batch_norm_layers(self.actor)
         self._critic_batch_norms = _batch_norm_layers(self.critics)
         self._target_batch_norms = _batch_norm_layers(self.target_critics)
 
-        # Learning rate schedule parameters
         self.learning_rate_schedule = learning_rate_schedule
         self.final_learning_rate_ratio = final_learning_rate_ratio
         self.num_schedule_updates = num_schedule_updates
         self._base_learning_rates = (actor_learning_rate, critic_learning_rate, alpha_learning_rate)
 
-        # Observation groups
         self._obs_groups = list(
             dict.fromkeys(
                 group
@@ -227,7 +201,6 @@ class SAC:
             )
         )
 
-        # Initialize update counters, actor state, and collection graphs
         self.num_env_steps = 0
         self.num_critic_updates = 0
         self._num_critic_updates_tensor = torch.zeros((), device=self.device)
@@ -237,13 +210,11 @@ class SAC:
         self._process_env_step_graph: CudaGraphCallable | None = None
         self._update_graphs: dict[int, CudaGraphCallable] = {}
 
-        # Configure optimizer state for CUDA graph capture
         self._configure_optimizer_capture()
 
     @torch.no_grad()
     def act(self, obs: TensorDict) -> torch.Tensor:
         """Sample actions and store transition data."""
-        # Sample uniform actions during warm-up unless an actor was loaded
         uniform = not self._actor_loaded and self.num_env_steps * self.storage.num_envs < self.num_warmup_transitions
         if self.use_cuda_graph:
             if uniform not in self._act_graphs:
@@ -254,7 +225,6 @@ class SAC:
         else:
             actions = self._act(obs, uniform=uniform)["actions"]
 
-        # Record observations and actions before env.step()
         self.transition.observations = obs
         self.transition.actions = actions
         return actions
@@ -267,7 +237,6 @@ class SAC:
 
         Final observations are used as next observations for environments that reset.
         """
-        # Resolve termination flags and observation groups
         done_mask = dones.reshape(-1).bool()
         time_outs = extras.get("time_outs", torch.zeros_like(done_mask)).to(self.device).reshape(-1).bool()
         groups = self._obs_groups
@@ -277,7 +246,6 @@ class SAC:
                 raise ValueError("SAC requires extras['final_obs'] on every step containing a done.")
             final_obs = obs
 
-        # Record the transition and update the return statistics
         process_env_step = self._process_env_step
         if self.use_cuda_graph:
             if self._process_env_step_graph is None:
@@ -297,7 +265,6 @@ class SAC:
         self.num_env_steps += 1
         self._num_steps_since_update += 1
 
-        # Reset model state for completed episodes
         self.actor.reset(dones)
         for critic in self.critics:
             critic.reset(dones)  # type: ignore
@@ -310,7 +277,6 @@ class SAC:
 
     def update(self) -> tuple[dict[str, float], dict[str, float]]:
         """Update normalizers and models from replay samples and return mean losses and statistics."""
-        # Update the observation normalizers using the transitions collected since the last update
         if self._num_steps_since_update:
             observations = self.storage.latest_observations(self._num_steps_since_update)
             self.actor.update_normalization(observations)  # type: ignore
@@ -323,7 +289,6 @@ class SAC:
         if self.is_multi_gpu:
             dist.all_reduce(self._max_abs_return, op=dist.ReduceOp.MAX)
 
-        # Wait until enough transitions have been collected
         ready = self.storage.size >= self.num_warmup_transitions and self.storage.size > 0
         if self.is_multi_gpu:
             ready_tensor = torch.tensor(ready, device=self.device, dtype=torch.long)
@@ -332,7 +297,6 @@ class SAC:
         if not ready:
             return {}, self._get_learning_rate_stats() | _to_floats(self._get_model_stats())
 
-        # Run all gradient updates of this iteration, captured as a single CUDA graph if enabled
         phase = self.num_critic_updates % self.actor_update_interval
         if self.use_cuda_graph:
             if phase not in self._update_graphs:
@@ -345,7 +309,6 @@ class SAC:
         self.num_critic_updates += self.num_updates
         self.learning_rate = self._base_learning_rates[1] * self._learning_rate_factor(self.num_critic_updates)
 
-        # Count actor updates separately for averaging actor losses and entropy
         actor_updates = sum((phase + i) % self.actor_update_interval == 0 for i in range(self.num_updates))
         actor_keys = ("actor", "alpha", "entropy", "symmetry")
         stat_names = {
@@ -353,12 +316,10 @@ class SAC:
             "q_value": "Model/mean_critic_q_value",
         }
 
-        # Synchronize with the device once for all losses and statistics
         metrics = _to_floats({**totals, **self._get_model_stats()})
         losses: dict[str, float] = {}
         stats = self._get_learning_rate_stats()
 
-        # Average accumulated metrics and separate losses from statistics
         for key, value in metrics.items():
             if key in totals:
                 value /= actor_updates if key in actor_keys else self.num_updates
@@ -411,11 +372,9 @@ class SAC:
         .. note::
             Loading an actor disables uniform action sampling during warm-up.
         """
-        # Resolve the default load configuration
         if load_cfg is None:
             load_cfg = self.get_default_load_cfg()
 
-        # Load the specified models and temperature
         if load_cfg.get("actor"):
             self._raw_actor.load_state_dict(loaded_dict["actor_state_dict"], strict=strict)
             self._actor_loaded = True
@@ -428,19 +387,16 @@ class SAC:
             with torch.no_grad():
                 self.log_alpha.copy_(loaded_dict["log_alpha"])
 
-        # Load the optimizer states and learning rate schedules
         if load_cfg.get("optimizer"):
             for name in ("actor", "critic", "alpha"):
                 getattr(self, f"{name}_optimizer").load_state_dict(loaded_dict[f"{name}_optimizer_state_dict"])
 
-        # Restore the update counters
         if load_cfg.get("iteration"):
             self.num_env_steps = loaded_dict["num_env_steps"]
             self.num_critic_updates = loaded_dict["num_critic_updates"]
             self._num_critic_updates_tensor.fill_(self.num_critic_updates)
         self.learning_rate = self._base_learning_rates[1] * self._learning_rate_factor(self.num_critic_updates)
 
-        # Reconfigure optimizer for CUDA graph capture
         self._configure_optimizer_capture()
 
         return load_cfg.get("iteration", False)
@@ -463,23 +419,19 @@ class SAC:
     @staticmethod
     def construct_algorithm(obs: TensorDict, env: VecEnv, cfg: dict, device: str) -> SAC:
         """Construct the SAC algorithm."""
-        # Resolve class callables and configs
         alg_class, alg_cfg = resolve_class(cfg["algorithm"])
         actor_class, actor_cfg = resolve_class(cfg["actor"])
         critic_class, critic_cfg = resolve_class(cfg["critic"])
         if not issubclass(critic_class, (QMLPModel, QCNNModel)):  # type: ignore
             raise ValueError("SAC requires QMLPModel or QCNNModel critics.")
 
-        # Resolve observation groups
         cfg["obs_groups"] = resolve_obs_groups(obs, cfg["obs_groups"], ["actor", "critic"])
 
-        # Resolve symmetry configuration if used
         alg_cfg = resolve_symmetry_config(alg_cfg, env)
 
-        # Initialize the actor and critics
         actor = actor_class(obs, cfg["obs_groups"], "actor", env.num_actions, **actor_cfg).to(device)
         print(f"Actor Model: {actor}")
-        num_critics = alg_cfg.pop("num_critics", 2)  # Number of critics to use in the ensemble
+        num_critics = alg_cfg.pop("num_critics", 2)
         critic_output_dim = (
             alg_cfg.get("num_bins", 101) if alg_cfg.get("critic_loss_type", "categorical") == "categorical" else 1
         )
@@ -489,7 +441,6 @@ class SAC:
         ]
         print(f"Critic Models: {critics[0]} (x{num_critics})")
 
-        # Initialize the storage
         storage = ReplayBuffer(
             env.num_envs,
             alg_cfg.pop("replay_buffer_capacity", 10_000_000),
@@ -501,10 +452,8 @@ class SAC:
             device=device,
         )
 
-        # Initialize the algorithm
         alg = alg_class(actor, critics, storage, device=device, **alg_cfg, multi_gpu_cfg=cfg["multi_gpu"])
 
-        # Compile the algorithm's models if requested
         alg.compile(cfg.get("torch_compile_mode"))
 
         return alg
@@ -548,17 +497,14 @@ class SAC:
 
     def _act(self, obs: TensorDict, uniform: bool) -> dict[str, torch.Tensor]:
         """Sample actions using only device operations."""
-        # Keep policy statistics available to the runner during uniform-action warm-up
         with _BatchNormMode(self._actor_batch_norms, training=False):
             actions = self.actor(obs, stochastic_output=True)
 
-        # Sample uniform actions during warm-up
         distribution = self.actor.distribution
         if uniform:
             uniform_actions = torch.rand(obs.batch_size[0], distribution.output_dim, device=self.device) * 2.0 - 1.0
             actions = distribution.range_offset + distribution.range_scale * uniform_actions  # type: ignore
         elif self.exploration_type == "held":
-            # Resample noise and repetition counts for environments whose held noise has expired
             resample = self._noise_steps_left <= 0
             self._noise.copy_(torch.where(resample[:, None], torch.randn_like(self._noise), self._noise))
             repeats = torch.searchsorted(self._noise_repeat_cdf, torch.rand_like(self._noise_steps_left.float()))
@@ -577,7 +523,6 @@ class SAC:
         final_observations: TensorDict,
     ) -> dict[str, torch.Tensor]:
         """Store a transition and update the return statistics using only device operations."""
-        # Replace reset observations with final observations for completed episodes
         next_observations = TensorDict(
             {
                 key: torch.where(dones.reshape(-1, *([1] * (value.ndim - 1))), final_observations[key], value)
@@ -586,7 +531,6 @@ class SAC:
             batch_size=next_observations.batch_size,
         )
 
-        # Record the transition
         transition = ReplayBuffer.Transition()
         transition.observations = observations
         transition.actions = actions
@@ -595,28 +539,23 @@ class SAC:
         transition.dones = dones
         transition.terminated = dones & ~time_outs
 
-        # Record discounted returns for reward normalization
         if self.reward_normalization:
             self._returns.mul_(self.gamma).add_(rewards)
             self._max_abs_return.copy_(torch.maximum(self._max_abs_return, self._returns.abs().max()))
             self._return_history.index_copy_(0, self.storage.write_index.view(1), self._returns.unsqueeze(0))  # type: ignore
             self._returns.mul_(~dones)
 
-        # Store the transition
         self.storage.write_transition(transition)
 
-        # Reset exploration for completed episodes
         self._noise_steps_left.mul_(~dones)
         return {}
 
     def _sample_batch(self) -> _Batch:
         """Build n-step returns, bootstrapping from the next state of the last valid transition."""
-        # Accumulate discounted rewards over valid replay transitions
         replay_batch = self.storage.sample(self.batch_size, length=self.num_return_steps)
         rewards = (replay_batch.rewards * self._discounts[: self.num_return_steps] * replay_batch.valid).sum(1)
         discounts = self._discounts[replay_batch.valid.sum(1)] * ~replay_batch.terminated
 
-        # Construct the batch
         batch = _Batch(
             observations=replay_batch.observations,
             actions=replay_batch.actions,
@@ -625,15 +564,12 @@ class SAC:
             bootstrap_discounts=discounts,
         )
 
-        # Apply symmetry data augmentation if enabled
         if self.symmetry is not None and self.symmetry.use_data_augmentation:
-            # Apply the same augmentation to current and next observations
             augment = self.symmetry.data_augmentation_func
             batch.observations, batch.actions = augment(
                 env=self.symmetry.env, obs=batch.observations, actions=batch.actions
             )
             batch.next_observations, _ = augment(env=self.symmetry.env, obs=batch.next_observations, actions=None)
-            # Repeat scalar targets to match the augmented observations and actions
             num_aug = batch.actions.shape[0] // self.batch_size
             batch.rewards = batch.rewards.repeat(num_aug)
             batch.bootstrap_discounts = batch.bootstrap_discounts.repeat(num_aug)
@@ -649,10 +585,8 @@ class SAC:
         """
         totals: dict[str, torch.Tensor] = {}
         for i in range(self.num_updates):
-            # Set the scheduled learning rates
             self._set_learning_rates(i)
 
-            # Sample and augment transitions and normalize rewards if enabled
             batch = self._sample_batch()
             if self.reward_normalization:
                 batch.rewards = batch.rewards / torch.maximum(
@@ -660,7 +594,6 @@ class SAC:
                     self._max_abs_return / self.reward_normalization_max_return,
                 )
 
-            # Run the gradient update with the configured actor update interval and sum the metrics
             metrics = self._gradient_step(batch, update_actor=(phase + i) % self.actor_update_interval == 0)
             for key, value in metrics.items():
                 totals[key] = totals[key] + value if key in totals else value
@@ -670,7 +603,6 @@ class SAC:
 
     def _gradient_step(self, batch: _Batch, update_actor: bool) -> dict[str, torch.Tensor]:
         """Perform one fixed-shape optimizer step."""
-        # Update the actor and temperature before the critics
         metrics = self._update_actor_and_alpha(batch) if update_actor else {}
         metrics.update(self._update_critics(batch))
         self._update_target_critics()
@@ -683,7 +615,6 @@ class SAC:
         with torch.autocast(
             device_type=torch.device(self.device).type, enabled=self.use_mixed_precision, dtype=torch.bfloat16
         ):
-            # Sample actions using joint batches when batch normalization is enabled
             if len(self._actor_batch_norms) > 0:
                 with _BatchNormMode(self._actor_batch_norms, training=True):
                     actions, log_probs = self._sample_actions(torch.cat([batch.observations, batch.next_observations]))  # type: ignore
@@ -692,7 +623,6 @@ class SAC:
             else:
                 actions, log_probs = self._sample_actions(batch.observations)
 
-            # Evaluate policy actions without accumulating critic parameter gradients
             normalized_actions = self._normalize_actions(actions)
             self.critics.requires_grad_(False)
             try:
@@ -703,18 +633,15 @@ class SAC:
             finally:
                 self.critics.requires_grad_(True)
 
-            # Compute the actor objective
             q_value = q_values.min(dim=0).values
             actor_loss = (self.log_alpha.detach().exp() * log_probs - q_value).mean()
 
-            # Compute the symmetry loss and add it to the actor loss if enabled
             symmetry_loss = None
             if self.symmetry is not None:
                 symmetry_loss = self.symmetry.compute_loss(self.actor, copy.copy(batch), self.batch_size)  # type: ignore
                 if self.symmetry.use_mirror_loss:
                     actor_loss = actor_loss + self.symmetry.mirror_loss_coeff * symmetry_loss
 
-        # Apply the gradients for the actor
         self.actor_optimizer.zero_grad(set_to_none=True)
         actor_loss.backward()
         if self.is_multi_gpu:
@@ -724,7 +651,6 @@ class SAC:
         self.actor_optimizer.step()
         _normalize_parameters(self.actor)
 
-        # Update the entropy temperature
         entropy = -log_probs.detach().float().mean()
         alpha_loss = self.log_alpha.exp() * (entropy - self.target_entropy)
         self.alpha_optimizer.zero_grad(set_to_none=True)
@@ -733,7 +659,6 @@ class SAC:
             self.reduce_parameters(self.alpha_optimizer)
         self.alpha_optimizer.step()
 
-        # Store the losses and sampled entropy
         metrics = {"actor": actor_loss.detach(), "alpha": alpha_loss.detach(), "entropy": entropy}
         if symmetry_loss is not None:
             metrics["symmetry"] = symmetry_loss.detach()
@@ -744,14 +669,12 @@ class SAC:
         with torch.autocast(
             device_type=torch.device(self.device).type, enabled=self.use_mixed_precision, dtype=torch.bfloat16
         ):
-            # Compute the critic targets without gradients
             normalized_actions = self._normalize_actions(batch.actions)
             with torch.no_grad():
                 with _BatchNormMode(self._actor_batch_norms, training=False):
                     next_actions, next_log_probs = self._sample_actions(batch.next_observations)
                 normalized_next_actions = self._normalize_actions(next_actions)
                 if len(self._critic_batch_norms) > 0:
-                    # Update target batch statistics using current and next observations
                     target_obs = torch.cat([batch.observations, batch.next_observations])
                     target_actions = torch.cat([normalized_actions, normalized_next_actions])
                     with _BatchNormMode(self._target_batch_norms, training=True):
@@ -765,14 +688,12 @@ class SAC:
                     ]
                 target = self._compute_target(next_outputs, batch, self.log_alpha.detach().exp() * next_log_probs)
 
-            # Evaluate the current state-action values
             if len(self._critic_batch_norms) > 0:
                 with _BatchNormMode(self._critic_batch_norms, training=True):
                     outputs = [critic(target_obs, target_actions)[: batch.actions.shape[0]] for critic in self.critics]
             else:
                 outputs = [critic(batch.observations, normalized_actions) for critic in self.critics]
 
-            # Compute scalar or categorical critic losses
             if self.critic_loss_type == "mse":
                 losses = [(output.squeeze(-1) - target).square().mean() for output in outputs]
             else:
@@ -781,7 +702,6 @@ class SAC:
                 ]
             critic_loss = torch.stack(losses).mean()
 
-        # Apply the gradients for the critics
         self.critic_optimizer.zero_grad(set_to_none=True)
         critic_loss.backward()
         if self.is_multi_gpu:
@@ -791,7 +711,6 @@ class SAC:
         self.critic_optimizer.step()
         _normalize_parameters(self.critics)
 
-        # Store the critic loss and mean Q-value
         with torch.no_grad():
             q_values = torch.stack([self._expected_value(output) for output in outputs])
             metrics = {"critic": critic_loss.detach(), "q_value": q_values.mean()}
@@ -800,10 +719,8 @@ class SAC:
     @torch.no_grad()
     def _update_target_critics(self) -> None:
         """Interpolate target parameters and copy observation normalizers, retaining target batch statistics."""
-        # Interpolate the target critic parameters
         torch._foreach_lerp_(list(self.target_critics.parameters()), list(self.critics.parameters()), self.tau)  # type: ignore
 
-        # Copy observation normalizers without overwriting target batch statistics
         for target, source in zip(self.target_critics, self.critics):
             for target_buffer, source_buffer in zip(target.obs_normalizer.buffers(), source.obs_normalizer.buffers()):  # type: ignore
                 target_buffer.copy_(source_buffer)
@@ -832,14 +749,12 @@ class SAC:
         self, next_outputs: list[torch.Tensor], batch: _Batch, entropy_bonus: torch.Tensor
     ) -> torch.Tensor:
         """Compute the shared critic target (values for scalar critics, probabilities for categorical critics)."""
-        # Select the critic with the lowest expected value
         next_values = [self._expected_value(output) for output in next_outputs]
         critic_indices = torch.stack(next_values).argmin(dim=0)
         next_output = torch.stack(next_outputs).gather(
             0, critic_indices.view(1, -1, 1).expand(1, -1, next_outputs[0].shape[-1])
         )[0]
 
-        # Bootstrap scalar values or project categorical distributions onto the fixed support
         if self.critic_loss_type == "mse":
             return batch.rewards + batch.bootstrap_discounts * (next_output.squeeze(-1) - entropy_bonus)
         return self._project(
@@ -850,13 +765,11 @@ class SAC:
         self, probs: torch.Tensor, rewards: torch.Tensor, discounts: torch.Tensor, entropy_bonus: torch.Tensor
     ) -> torch.Tensor:
         """Project the shifted and scaled categorical distribution onto the fixed support."""
-        # Map the shifted categorical support to fractional bin positions
         v_min, v_max = self.value_range
         delta = (v_max - v_min) / (self.num_bins - 1)
         shifted = rewards.unsqueeze(1) + discounts.unsqueeze(1) * (self._bin_values - entropy_bonus.unsqueeze(1))
         positions = (shifted.clamp(v_min, v_max) - v_min) / delta
 
-        # Distribute each probability between its neighboring bins
         lower = positions.floor().long().clamp(0, self.num_bins - 1)
         upper = (lower + 1).clamp(max=self.num_bins - 1)
         upper_weight = positions - lower.float()
@@ -926,7 +839,6 @@ class SAC:
 
     def _configure_optimizer_capture(self) -> None:
         """Configure optimizers and static update functions for CUDA graph capture."""
-        # Configure capturable learning rates and optimizer step counters
         for optimizer in (self.actor_optimizer, self.critic_optimizer, self.alpha_optimizer):
             for param_group in optimizer.param_groups:
                 if self.use_cuda_graph and "capturable" not in param_group:
@@ -941,7 +853,6 @@ class SAC:
                 if "step" in state:
                     state["step"] = state["step"].to(self.device if self.use_cuda_graph else "cpu")
 
-        # Discard graphs that reference the previous optimizer state
         self._update_graphs.clear()
 
 
