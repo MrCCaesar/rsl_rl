@@ -473,7 +473,9 @@ class ResidualSEMLP(CudaExecution, ResidualMLP):
         for layer in self.modules():
             if isinstance(layer, SELinear):
                 if layer.transpose:
-                    layer.weight.copy_(nn.functional.normalize(layer.weight, dim=0, eps=1e-8) * math.sqrt(0.5))
+                    column_norms_sq = layer.weight.square().sum(dim=0)
+                    row_norms = (column_norms_sq + column_norms_sq.index_select(0, layer.indices)).sqrt()
+                    layer.weight.div_(row_norms.clamp_min_(1e-8))
                 else:
                     layer.weight.copy_(nn.functional.normalize(layer.weight, dim=1, eps=1e-8))
 

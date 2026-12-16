@@ -355,7 +355,11 @@ def test_residual_se_mlp_projection() -> None:
     x = torch.randn(32, 4, dtype=torch.float64) + torch.arange(4)
     model(x).square().sum().backward()
     optimizer.step()
+    with torch.no_grad():
+        model.output_layer.weight[:, 0].mul_(2)
+        expected = torch.nn.functional.normalize(model.output_layer.expanded()[0], dim=1, eps=1e-8)
     model.normalize_parameters()
+    torch.testing.assert_close(model.output_layer.expanded()[0], expected)
     for layer in model.modules():
         if isinstance(layer, SELinear):
             weights, _ = layer.expanded()
