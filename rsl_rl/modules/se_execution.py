@@ -14,9 +14,12 @@ from contextlib import contextmanager
 from threading import local
 from typing import Any
 
+from rsl_rl.utils import CudaGraphCallable
+
 Tensor = torch.Tensor
 Tensors = tuple[Tensor, ...]
 _capture_streams = local()
+_CACHE_KEYS = ("_training_cache", "_inference_cache", "_dense")
 
 
 @contextmanager
@@ -219,13 +222,16 @@ class CudaExecution:
     def __getstate__(self) -> dict:
         """Omit derived weights and CUDA graph handles from copies and checkpoints."""
         state = super().__getstate__()
-        for key in ("_training_cache", "_inference_cache", "_dense", "_external_capture"):
+        for key in (*_CACHE_KEYS, "_external_capture"):
             state.pop(key, None)
         return state
 
-    def _apply(self, fn: Callable, recurse: bool = True) -> Any:
-        for key in ("_training_cache", "_inference_cache", "_dense"):
+    def _clear_cache(self) -> None:
+        for key in _CACHE_KEYS:
             self.__dict__.pop(key, None)
+
+    def _apply(self, fn: Callable, recurse: bool = True) -> Any:
+        self._clear_cache()
         return super()._apply(fn, recurse)
 
     def _capture_forward(self, *args: Tensor) -> Tensor | Tensors:
@@ -237,15 +243,23 @@ class CudaExecution:
     def _replay_parameters(self) -> Tensors:
         return tuple(self.parameters())
 
-    def _execute(self, *args: Tensor) -> Tensor | Tensors:
+    def _execute(self, *args: Tensor, fallback: bool = False) -> Tensor | Tensors:
         x = args[0]
         if not x.is_cuda or torch.compiler.is_compiling():
             return self._eager(*args)
-        if torch.cuda.is_current_stream_capturing():
-            self._external_capture = True
-            return self._capture_forward(*args)
+        scope = CudaGraphCallable.current_scope.get()
+        capturing = torch.cuda.is_current_stream_capturing()
+        if capturing or scope is not None:
+            if scope is not None and any(key in self.__dict__ for key in _CACHE_KEYS):
+                scope.callback(self._clear_cache)
+            if capturing:
+                self._external_capture = True
+            return self._eager(*args) if fallback else self._capture_forward(*args)
+        if self.__dict__.get("_external_capture", False):
+            self._clear_cache()
+            return self._eager(*args)
         if (
-            self.__dict__.get("_external_capture", False)
+            fallback
             or torch.is_autocast_enabled()
             or torch.cuda.current_device() != x.device.index
             or torch.distributed.is_initialized()

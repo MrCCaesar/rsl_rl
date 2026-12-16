@@ -1195,6 +1195,27 @@ CPU, automatic mixed precision, distributed training, and
 graph captures a module, it owns subsequent execution of that module
 without nested replay. Exported policies continue to use standard layers.
 
+``CudaGraphCallable`` releases inner caches after warm-up or capture. For
+native PyTorch capture, enter the cleanup scope first so it exits after CUDA
+finishes capturing, even if you only call ``replay()`` afterward.
+
+.. code-block:: python
+
+   import torch
+   from rsl_rl.utils import CudaGraphCallable
+
+   graph = torch.cuda.CUDAGraph()
+   with CudaGraphCallable.capture_scope(), torch.cuda.graph(graph):
+       output = model(x)
+   graph.replay()
+
+Without the scope, cleanup waits for the next uncaptured model call.
+
+When switching a warmed-up model to compiled execution, use
+``rsl_rl.utils.compile_model(model, "default")`` to release existing SE
+caches, including those on nested modules. Calling ``torch.compile``
+directly skips this cleanup.
+
 Residual policies for SAC
 ~~~~~~~~~~~~~~~~~~~~~~~~~
 

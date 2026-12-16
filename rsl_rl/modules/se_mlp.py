@@ -411,7 +411,7 @@ class ResidualSEMLP(CudaExecution, ResidualMLP):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Evaluate the residual network with fixed-shape CUDA replay when available."""
-        if (
+        fallback = (
             triton is None
             or not x.is_cuda
             or torch.compiler.is_compiling()
@@ -421,9 +421,8 @@ class ResidualSEMLP(CudaExecution, ResidualMLP):
             or torch.cuda.current_device() != x.device.index
             or not 0 < math.prod(x.shape[:-1]) <= 8192
             or any(m._forward_hooks or m._forward_pre_hooks or m._backward_hooks for m in self.modules())
-        ):
-            return super().forward(x)
-        return self._execute(x)
+        )
+        return self._execute(x, fallback=fallback)
 
     def _eager(self, x: torch.Tensor) -> torch.Tensor:
         return super().forward(x)

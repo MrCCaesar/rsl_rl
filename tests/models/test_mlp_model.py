@@ -358,6 +358,62 @@ def test_se_cuda_replay_multiple_forwards() -> None:
         torch.testing.assert_close(model(x[:2]), model._eager(x[:2]))
 
 
+def _warm_se_mlp() -> tuple[torch.nn.Module, torch.Tensor]:
+    from rsl_rl.modules import SEMLP, MirrorSpec
+
+    spec = MirrorSpec.paired(4)
+    model = SEMLP(4, 4, input_spec=spec, output_spec=spec, hidden_dims=[16]).cuda()
+    x = torch.randn(8, 4, device="cuda")
+    for _ in range(4):
+        model(x).sum().backward()
+        with torch.no_grad():
+            model(x)
+    return model, x
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph replay requires CUDA")
+@pytest.mark.parametrize("warmup", [0, 1, None])
+def test_se_external_capture_releases_graphs(warmup: int | None) -> None:
+    """Drop both internal graphs when an outer graph takes over."""
+    import weakref
+
+    from rsl_rl.utils import CudaGraphCallable
+
+    model, x = _warm_se_mlp()
+    training = weakref.ref(model._training_cache.graph)
+    inference = weakref.ref(model._inference_cache.graph)
+    with torch.no_grad():
+        if warmup is None:
+            graph = torch.cuda.CUDAGraph()
+            with CudaGraphCallable.capture_scope(), torch.cuda.graph(graph):
+                output = model(x)
+            x.add_(1)
+            graph.replay()
+        else:
+            outer = CudaGraphCallable(lambda arg: {"y": model(arg)}, "cuda", num_warmup=warmup)
+            outer(x)
+            outer(x)
+            assert outer.graph is not None
+            x.add_(1)
+            output = outer(x)["y"]
+        assert training() is None and inference() is None
+        torch.testing.assert_close(output, model._eager(x))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph replay requires CUDA")
+def test_se_compile_releases_graphs() -> None:
+    """Release existing graphs on nested SE modules when switching to compilation."""
+    import weakref
+
+    from rsl_rl.utils import compile_model
+
+    layer, _ = _warm_se_mlp()
+    training = weakref.ref(layer._training_cache.graph)
+    inference = weakref.ref(layer._inference_cache.graph)
+    compile_model(torch.nn.Sequential(layer), "default")
+    assert training() is None and inference() is None
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph replay requires CUDA")
 def test_residual_se_outer_graph_eval_gradient() -> None:
     """Keep the eval gradient when the same outer graph updates BatchNorm before backward."""
@@ -389,6 +445,33 @@ def test_residual_se_outer_graph_eval_gradient() -> None:
         reference.load_state_dict(model.state_dict())
         (expected,) = torch.autograd.grad(reference._eager(x).square().mean(), x)
         torch.testing.assert_close(outer(x.detach())["grad"], expected, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph replay requires CUDA")
+@pytest.mark.parametrize("autocast", [False, True])
+@torch.no_grad()
+def test_residual_se_capture_fallback(autocast: bool) -> None:
+    """Release a cached residual graph even when the outer graph needs the eager path."""
+    import weakref
+
+    from rsl_rl.modules import MirrorSpec, ResidualSEMLP
+    from rsl_rl.utils import CudaGraphCallable
+
+    pytest.importorskip("triton")
+    spec = MirrorSpec.paired(4)
+    model = ResidualSEMLP(4, 4, input_spec=spec, output_spec=spec, hidden_dim=16, num_blocks=1).cuda().eval()
+    x = torch.randn(8193, 4, device="cuda")
+    for _ in range(4):
+        model(x[:8192])
+    cached = weakref.ref(model._inference_cache.graph)
+    outer = CudaGraphCallable(lambda arg: {"y": model(arg)}, "cuda", num_warmup=1)
+    with torch.autocast("cuda", enabled=autocast):
+        arg = x[:32] if autocast else x
+        outer(arg)
+        assert cached() is None
+        torch.testing.assert_close(outer(arg)["y"], model._eager(arg))
+    model(x[:8192])
+    assert "_inference_cache" not in vars(model)
 
 
 def test_residual_se_mlp_projection() -> None:

@@ -11,7 +11,9 @@ import importlib
 import pkgutil
 import torch
 import warnings
-from collections.abc import Iterable
+from collections.abc import Generator, Iterable
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from tensordict import TensorDict
 from typing import Any, Callable
 
@@ -329,6 +331,11 @@ def compile_model(model: torch.nn.Module, mode: str | None = None) -> torch.nn.M
             f"torch_compile_mode='{mode}' uses CUDA graphs which are incompatible with the algorithms' multi-model "
             f"forward pattern. Use 'default' or 'max-autotune-no-cudagraphs', or set to None to disable."
         )
+    from rsl_rl.modules.se_execution import CudaExecution
+
+    for module in model.modules():
+        if isinstance(module, CudaExecution):
+            module._clear_cache()
     return torch.compile(model, mode=mode)  # type: ignore
 
 
@@ -338,6 +345,8 @@ class CudaGraphCallable:
     The inputs of each call are copied into static buffers before the graph is replayed. The function must only use
     tensor operations that are valid during graph capture and return a dictionary of tensors.
     """
+
+    current_scope: ContextVar[ExitStack | None] = ContextVar("cuda_graph_scope", default=None)
 
     def __init__(self, fn: Callable[..., dict[str, torch.Tensor]], device: str, num_warmup: int = 3) -> None:
         """Initialize the graph wrapper.
@@ -353,13 +362,24 @@ class CudaGraphCallable:
         self.graph: torch.cuda.CUDAGraph | None = None
         self._stream = torch.cuda.Stream(device=device)
 
+    @classmethod
+    @contextmanager
+    def capture_scope(cls) -> Generator[None, None, None]:
+        """Wrap a native torch.cuda.graph context to release inner caches after capture."""
+        with ExitStack() as stack:
+            token = cls.current_scope.set(stack)
+            try:
+                yield
+            finally:
+                cls.current_scope.reset(token)
+
     def __call__(self, *args: torch.Tensor | TensorDict) -> dict[str, torch.Tensor]:
         """Run an eager warm-up call or replay the captured graph with new inputs."""
         with torch.cuda.device(self._stream.device):
             if self.graph is None and self.num_calls < self.num_warmup:
                 self.num_calls += 1
                 self._stream.wait_stream(torch.cuda.current_stream())
-                with torch.cuda.stream(self._stream):
+                with self.capture_scope(), torch.cuda.stream(self._stream):
                     outputs = self.fn(*args)
                 torch.cuda.current_stream().wait_stream(self._stream)
                 return outputs
@@ -368,7 +388,7 @@ class CudaGraphCallable:
                 self.graph = torch.cuda.CUDAGraph()
                 with torch.inference_mode(False):
                     self.graph.register_generator_state(torch.cuda.default_generators[self._stream.device.index])
-                with torch.cuda.graph(self.graph, stream=self._stream):
+                with self.capture_scope(), torch.cuda.graph(self.graph, stream=self._stream):
                     self._static_outputs = self.fn(*self._static_args)
             else:
                 for static, arg in zip(self._static_args, args):
