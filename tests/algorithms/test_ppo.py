@@ -609,3 +609,6 @@ def test_se_ppo_training(kind: str) -> None:
         scripted = torch.jit.script(actor.as_jit())
         args = ([obs["image"][:1]],) if kind == "cnn" else ()
         torch.testing.assert_close(scripted(obs["policy"][:1], *args), mean[:1], atol=1e-5, rtol=1e-5)
+        if kind == "cnn":
+            with pytest.raises(torch.jit.Error, match="input width"):
+                scripted(obs["policy"][:1], [obs["image"][:1, ..., :-1]])

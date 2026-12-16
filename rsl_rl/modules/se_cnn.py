@@ -16,8 +16,19 @@ from rsl_rl.modules.mirror import MirrorSpec
 from rsl_rl.modules.se_execution import SequentialExecution
 
 
+class _CheckWidth(nn.Module):
+    def __init__(self, width: int) -> None:
+        super().__init__()
+        self.width = width
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.size(-1) != self.width:
+            raise ValueError(f"SECNN expected input width {self.width}, got {x.size(-1)}")
+        return x
+
+
 class _MirrorConv(nn.Module):
-    def __init__(self, conv: nn.Conv2d, first: bool) -> None:
+    def __init__(self, conv: nn.Conv2d, input_width: int | None) -> None:
         super().__init__()
         self.weight = nn.Parameter(conv.weight[::2].detach().clone())
         self.bias = nn.Parameter(conv.bias[::2].detach().clone())
@@ -25,11 +36,11 @@ class _MirrorConv(nn.Module):
         self.padding = conv.padding
         self.padding_mode = conv.padding_mode
         self.dilation = conv.dilation
-        self.first = first
+        self.check_width = _CheckWidth(input_width) if input_width is not None else None
 
     def expanded(self) -> tuple[torch.Tensor, torch.Tensor]:
         reflected = self.weight.flip(-1)
-        if not self.first:
+        if self.check_width is None:
             reflected = reflected.unflatten(1, (-1, 2)).flip(2).flatten(1, 2)
         return torch.stack((self.weight, reflected), 1).flatten(0, 1), self.bias.repeat_interleave(2)
 
@@ -37,6 +48,8 @@ class _MirrorConv(nn.Module):
         return self.convolve(x, *self.expanded())
 
     def convolve(self, x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor) -> torch.Tensor:
+        if self.check_width is not None:
+            x = self.check_width(x)
         padding = self.padding
         if self.padding_mode != "zeros":
             h, w = padding
@@ -45,7 +58,7 @@ class _MirrorConv(nn.Module):
         return nn.functional.conv2d(x, weight, bias, self.stride, padding, self.dilation)
 
     @torch.no_grad()
-    def materialize(self) -> nn.Conv2d:
+    def materialize(self) -> nn.Module:
         weight, bias = self.expanded()
         layer = nn.Conv2d(
             weight.size(1),
@@ -60,7 +73,7 @@ class _MirrorConv(nn.Module):
         )
         layer.weight.copy_(weight)
         layer.bias.copy_(bias)
-        return layer
+        return nn.Sequential(self.check_width, layer) if self.check_width is not None else layer
 
 
 class SECNN(SequentialExecution, CNN):
@@ -84,7 +97,7 @@ class SECNN(SequentialExecution, CNN):
         for idx, layer in enumerate(self):
             if isinstance(layer, nn.Conv2d):
                 k, s, p, d = layer.kernel_size[1], layer.stride[1], layer.padding[1], layer.dilation[1]
-                self[idx] = _MirrorConv(layer, first)
+                self[idx] = _MirrorConv(layer, width if first else None)
                 first = False
             elif isinstance(layer, nn.MaxPool2d):
                 k, s, p, d = layer.kernel_size, layer.stride, layer.padding, layer.dilation
