@@ -199,3 +199,26 @@ def test_se_normalization_matches_mirror_pairs() -> None:
             (norm(spec.apply(x)), spec.apply(norm(x))),
         ):
             torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
+
+
+def test_residual_se_normalization() -> None:
+    """Match an explicitly doubled batch and preserve symmetry after optimization."""
+    from rsl_rl.modules import MirrorSpec, SEBatchNorm1d, SERMSNorm
+
+    spec = MirrorSpec.signed_permutation([1, 0, 2, 3], [-1, -1, -1, 1])
+    bn = SEBatchNorm1d(spec).double()
+    ref = torch.nn.BatchNorm1d(4, momentum=0.01).double()
+    rms = SERMSNorm(4).double()
+    hidden = MirrorSpec.paired(4)
+    x = torch.randn(11, 4, dtype=torch.float64) + torch.arange(4)
+    expected = ref(torch.cat([x, spec.apply(x)]))[: len(x)]
+    torch.testing.assert_close(bn(x), expected)
+    torch.testing.assert_close(bn.running_mean, ref.running_mean)
+    torch.testing.assert_close(bn.running_var, ref.running_var)
+    opt = torch.optim.Adam([*bn.parameters(), *rms.parameters()])
+    (bn(x) + rms(x)).square().mean().backward()
+    opt.step()
+    for training in (True, False):
+        bn.train(training)
+        torch.testing.assert_close(bn(spec.apply(x)), spec.apply(bn(x)), atol=1e-10, rtol=1e-10)
+        torch.testing.assert_close(rms(hidden.apply(x)), hidden.apply(rms(x)), atol=1e-10, rtol=1e-10)

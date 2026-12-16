@@ -1194,3 +1194,22 @@ CPU, automatic mixed precision, distributed training, and
 ``torch.compile`` use the regular tensor implementation. When an outer CUDA
 graph captures a module, it owns subsequent execution of that module
 without nested replay. Exported policies continue to use standard layers.
+
+Residual policies for SAC
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+To keep the FlashSAC residual layout, select the following networks on the
+vector models shown above. The model supplies the input and output reflections,
+including the action coordinates for each Q network.
+
+.. code-block:: python
+
+   sac_actor["network_cfg"] = {"class_name": "ResidualSEMLP", "hidden_dim": 128, "num_blocks": 2}
+   sac_critic["network_cfg"] = {"class_name": "ResidualSEMLP", "hidden_dim": 256, "num_blocks": 2}
+   sac_actor["obs_normalization"] = sac_critic["obs_normalization"] = False
+
+Each block expands by a factor of four by default. Batch normalization combines
+the moments of a batch and its mirror without materializing a doubled batch.
+The final RMS normalization shares scales within each hidden pair. SAC projects
+the expanded linear rows after optimizer updates. The residual network uses
+its own input normalization and runs in the enclosing SAC CUDA graph when enabled.

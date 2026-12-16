@@ -487,13 +487,13 @@ def test_recurrent_models_are_rejected(role: str) -> None:
         SAC.construct_algorithm(env.get_observations(), env, cfg, "cpu")
 
 
-@pytest.mark.parametrize("visual", [False, True])
-def test_se_sac_training(visual: bool) -> None:
+@pytest.mark.parametrize(("visual", "residual"), [(False, False), (True, False), (False, True)])
+def test_se_sac_training(visual: bool, residual: bool) -> None:
     """Check joint action-value invariance and squashed densities after an update."""
     from rsl_rl.modules import MirrorSpec
 
     cfg = _make_train_cfg()
-    cfg["algorithm"].update(critic_loss_type="categorical" if visual else "mse", num_updates=4)
+    cfg["algorithm"].update(critic_loss_type="categorical" if visual or residual else "mse", num_updates=4)
     act = MirrorSpec.signed_permutation([1, 0, 2, 3], [-1, -1, -1, 1])
     spec = {
         "observations": {"policy": MirrorSpec.paired(8).to_dict(), "image": {"flip": "horizontal"}},
@@ -504,6 +504,8 @@ def test_se_sac_training(visual: bool) -> None:
             class_name=("Q" if role == "critic" else "") + ("SECNNModel" if visual else "SEMLPModel"),
             equivariance_cfg=spec,
         )
+        if residual:
+            cfg[role].update(network_cfg={"class_name": "ResidualSEMLP", "hidden_dim": 16}, obs_normalization=False)
         if visual:
             cfg["obs_groups"][role] = ["policy", "image"]
             cfg[role]["cnn_cfg"] = {"output_channels": [4], "kernel_size": 4, "stride": 2}
@@ -535,3 +537,6 @@ def test_se_sac_training(visual: bool) -> None:
     torch.testing.assert_close(dist.log_prob(b), logp, atol=1e-5, rtol=1e-5)
     for q in alg.critics:
         torch.testing.assert_close(q(obs, a), q(reflected, act.apply(a)), atol=1e-5, rtol=1e-5)
+    if residual:
+        scripted = torch.jit.script(alg.actor.as_jit().eval())
+        torch.testing.assert_close(scripted(obs["policy"]), alg.actor(obs), atol=1e-5, rtol=1e-5)

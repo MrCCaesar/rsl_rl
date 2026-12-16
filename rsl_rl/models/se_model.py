@@ -16,6 +16,7 @@ from rsl_rl.modules import (
     SEMLP,
     GaussianDistribution,
     MirrorSpec,
+    ResidualSEMLP,
     SEEmpiricalNormalization,
     SEGaussianDistribution,
     SESquashedGaussianDistribution,
@@ -55,7 +56,9 @@ def _encoders(
     return encoders
 
 
-def _standard_network(network: nn.Sequential) -> nn.Sequential:
+def _standard_network(network: nn.Sequential | ResidualSEMLP) -> nn.Module:
+    if isinstance(network, ResidualSEMLP):
+        return network.materialize()
     return nn.Sequential(*(m.materialize() if hasattr(m, "materialize") else m for m in network))
 
 
@@ -78,8 +81,7 @@ class _SEModel:
         **kwargs: Any,
     ) -> None:
         """Build the mirror representation in the same order as get_latent."""
-        if kwargs.pop("network_cfg", None) is not None:
-            raise ValueError("SE models construct a shared-weight network and do not accept network_cfg.")
+        network_cfg = kwargs.pop("network_cfg", None)
         keys = obs_groups[obs_set]
         rules = equivariance_cfg["observations"]
         missing = set(keys) - rules.keys()
@@ -117,13 +119,14 @@ class _SEModel:
                 else:
                     raise ValueError("SE actors require a Gaussian or squashed Gaussian distribution.")
                 distribution_cfg = {"class_name": dist, **params}
-        network = {
-            "class_name": SEMLP,
-            "input_spec": latent,
-            "output_spec": output,
-            "hidden_dims": hidden_dims,
-            "activation": activation,
-        }
+        if network_cfg is None:
+            network = {"class_name": SEMLP, "hidden_dims": hidden_dims, "activation": activation}
+        else:
+            cls, params = resolve_class(network_cfg)
+            if cls is not ResidualSEMLP or not isinstance(self, (SEMLPModel, QSEMLPModel)):
+                raise ValueError("Only SEMLPModel and QSEMLPModel support network_cfg with ResidualSEMLP.")
+            network = {"class_name": cls, **params}
+        network.update(input_spec=latent, output_spec=output)
         super().__init__(
             obs,
             obs_groups,

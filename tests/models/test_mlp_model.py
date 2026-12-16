@@ -342,3 +342,24 @@ def test_se_cuda_replay_multiple_forwards() -> None:
     with torch.no_grad():
         torch.testing.assert_close(copy.deepcopy(model)(x), model._eager(x))
         torch.testing.assert_close(model(x[:2]), model._eager(x[:2]))
+
+
+def test_residual_se_mlp_projection() -> None:
+    """Project expanded rows and retain symmetry with signed inputs and outputs."""
+    from rsl_rl.modules import MirrorSpec, ResidualSEMLP, SELinear
+
+    spec = MirrorSpec.signed_permutation([1, 0, 2, 3], [-1, -1, -1, 1])
+    model = ResidualSEMLP(4, 4, input_spec=spec, output_spec=spec, hidden_dim=8).double()
+    assert model.input_layer.bias is None
+    optimizer = torch.optim.Adam(model.parameters())
+    x = torch.randn(32, 4, dtype=torch.float64) + torch.arange(4)
+    model(x).square().sum().backward()
+    optimizer.step()
+    model.normalize_parameters()
+    for layer in model.modules():
+        if isinstance(layer, SELinear):
+            weights, _ = layer.expanded()
+            torch.testing.assert_close(weights.norm(dim=1), torch.ones_like(weights[:, 0]))
+    model.eval()
+    torch.testing.assert_close(model(spec.apply(x)), spec.apply(model(x)), atol=1e-10, rtol=1e-10)
+    torch.testing.assert_close(model.materialize()(x), model(x))

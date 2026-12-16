@@ -16,6 +16,7 @@ from .distribution import (
 from .mirror import MirrorSpec
 from .mlp import MLP, ResidualMLP
 from .normalization import EmpiricalDiscountedVariationNormalization, EmpiricalNormalization, SEEmpiricalNormalization
+from .residual_se_mlp import ResidualSEMLP, SEBatchNorm1d, SERMSNorm
 from .rnn import RNN, HiddenState
 from .se_cnn import SECNN
 from .se_distribution import SEGaussianDistribution, SESquashedGaussianDistribution
@@ -38,9 +39,12 @@ __all__ = [
     "HiddenState",
     "MirrorSpec",
     "ResidualMLP",
+    "ResidualSEMLP",
+    "SEBatchNorm1d",
     "SEEmpiricalNormalization",
     "SEGaussianDistribution",
     "SELinear",
+    "SERMSNorm",
     "SESquashedGaussianDistribution",
     "SquashedGaussianDistribution",
 ]

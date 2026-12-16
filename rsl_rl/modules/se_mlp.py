@@ -21,7 +21,7 @@ def _representatives(spec: MirrorSpec) -> tuple[list[int], list[int]]:
 class SELinear(nn.Module):
     """Affine map with adjacent mirror pairs on its input or output axis."""
 
-    def __init__(self, input_spec: MirrorSpec, output_spec: MirrorSpec) -> None:
+    def __init__(self, input_spec: MirrorSpec, output_spec: MirrorSpec, bias: bool = True) -> None:
         """Store one independent row or column per pair and one bias per orbit."""
         super().__init__()
         n, m = len(input_spec), len(output_spec)
@@ -36,7 +36,7 @@ class SELinear(nn.Module):
         self.register_buffer("signs", torch.Tensor(other.signs), persistent=False)
         self.weight = nn.Parameter(torch.empty((n if self.transpose else m) // 2, len(other)))
         reps, slots = _representatives(output_spec)
-        self.bias = nn.Parameter(torch.empty(len(reps)))
+        self.bias = nn.Parameter(torch.empty(len(reps))) if bias else None
         self.register_buffer("bias_indices", torch.tensor(slots), persistent=False)
         self.register_buffer(
             "bias_signs",
@@ -47,15 +47,18 @@ class SELinear(nn.Module):
         )
         bound = n**-0.5
         nn.init.uniform_(self.weight, -bound, bound)
-        nn.init.uniform_(self.bias, -bound, bound)
+        if self.bias is not None:
+            nn.init.uniform_(self.bias, -bound, bound)
 
-    def expanded(self) -> tuple[torch.Tensor, torch.Tensor]:
+    def expanded(self) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Materialize differentiable weights in standard linear-layer layout."""
         if self.paired_input and not self.transpose:
             reflected = self.weight.unflatten(1, (-1, 2)).flip(-1).flatten(1)
         else:
             reflected = self.weight.index_select(1, self.indices) * self.signs
         weight = torch.stack((self.weight, reflected), dim=1).flatten(0, 1)
+        if self.bias is None:
+            return weight.t() if self.transpose else weight, None
         if not self.transpose:
             return weight, self.bias.repeat_interleave(2)
         bias = nn.functional.pad(self.bias, (0, 1)).index_select(0, self.bias_indices) * self.bias_signs
@@ -69,9 +72,12 @@ class SELinear(nn.Module):
     def materialize(self) -> nn.Linear:
         """Copy the expanded parameters into a standard inference layer."""
         weight, bias = self.expanded()
-        layer = nn.Linear(weight.size(1), weight.size(0), device=weight.device, dtype=weight.dtype)
+        layer = nn.Linear(
+            weight.size(1), weight.size(0), bias=bias is not None, device=weight.device, dtype=weight.dtype
+        )
         layer.weight.copy_(weight)
-        layer.bias.copy_(bias)
+        if bias is not None:
+            layer.bias.copy_(bias)
         return layer
 
 
