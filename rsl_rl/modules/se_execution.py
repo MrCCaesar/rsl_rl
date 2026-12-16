@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import copy
 import torch
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from threading import local
 from typing import Any
@@ -15,7 +15,7 @@ _capture_streams = local()
 
 
 @contextmanager
-def _record(graph: torch.cuda.CUDAGraph) -> Iterator[None]:
+def _record(graph: torch.cuda.CUDAGraph) -> Generator[None, None, None]:
     graph.capture_begin(capture_error_mode="thread_local")
     try:
         yield
@@ -24,7 +24,7 @@ def _record(graph: torch.cuda.CUDAGraph) -> Iterator[None]:
 
 
 @contextmanager
-def _side_stream() -> Iterator[None]:
+def _side_stream() -> Generator[None, None, None]:
     caller = torch.cuda.current_stream()
     streams = _capture_streams.__dict__
     if caller.device not in streams:
@@ -42,6 +42,22 @@ def _tuple(output: Tensor | Tensors) -> Tensors:
     return output if isinstance(output, tuple) else (output,)
 
 
+@contextmanager
+def _preserve_stats(model: Any) -> Generator[None, None, None]:
+    """Discard running-stat updates from warmup and backward recomputation."""
+    stats = [
+        (buf, buf.clone())
+        for layer in model.modules()
+        if isinstance(layer, torch.nn.BatchNorm1d) and layer.track_running_stats
+        for buf in (layer.running_mean, layer.running_var, layer.num_batches_tracked)
+    ]
+    try:
+        yield
+    finally:
+        for buf, saved in stats:
+            buf.copy_(saved)
+
+
 class _Training:
     """Capture the forward and vector-Jacobian product separately for arbitrary loss functions."""
 
@@ -52,10 +68,10 @@ class _Training:
         self.backward = torch.cuda.CUDAGraph()
         aliases = {id(p): p.detach().requires_grad_(p.requires_grad) for p in params}
         aliases.update({id(b): b for b in model.buffers()})
-        fn = copy.deepcopy(model, aliases)._eager
+        fn = copy.deepcopy(model, aliases)._capture_forward
         surface = self.inputs + tuple(aliases[id(p)] for p in params)
         wrt = tuple(x for x in surface if x.requires_grad)
-        with _side_stream():
+        with _side_stream(), _preserve_stats(model):
             warm = _tuple(fn(*self.inputs))
             self.seeds = tuple(torch.zeros_like(t) for t in warm)
             torch.autograd.grad(warm, wrt, self.seeds)
@@ -78,9 +94,9 @@ class _Replay(torch.autograd.Function):
     """Return independent tensors and restore activations for out-of-order backward calls."""
 
     @staticmethod
-    def forward(ctx: Any, graph: _Training, fn: Callable, *args: Tensor) -> Tensors:
+    def forward(ctx: Any, graph: _Training, model: Any, *args: Tensor) -> Tensors:
         ctx.graph = graph
-        ctx.fn = fn
+        ctx.model = model
         ctx.save_for_backward(*args)
         graph.run(args)
         ctx.generation = graph.generation
@@ -93,12 +109,14 @@ class _Replay(torch.autograd.Function):
         if torch.is_grad_enabled():
             n = len(graph.inputs)
             inputs = tuple(x.clone() for x in args[:n])
-            outputs = ctx.fn(*inputs)
+            with _preserve_stats(ctx.model):
+                outputs = ctx.model._eager(*inputs)
             wrt = [arg for arg in (*inputs, *args[n:]) if arg.requires_grad]
             derivatives = iter(torch.autograd.grad(outputs, wrt, grads, create_graph=True))
             return (None, None, *(next(derivatives) if arg.requires_grad else None for arg in args))
         if ctx.generation != graph.generation:
-            graph.run(args)
+            with _preserve_stats(ctx.model):
+                graph.run(args)
         for dst, src in zip(graph.seeds, grads):
             dst.copy_(src)
         graph.backward.replay()
@@ -114,7 +132,7 @@ class _Inference:
         self.versions = versions
         self.inputs = tuple(x.detach().clone() for x in args)
         self.graph = torch.cuda.CUDAGraph()
-        with _side_stream():
+        with _side_stream(), _preserve_stats(model):
             model._inference(self.weights, *self.inputs)
             with _record(self.graph):
                 self.output = model._inference(self.weights, *self.inputs)
@@ -149,6 +167,7 @@ class _Execution:
             tuple((p.data_ptr(), p.requires_grad) for p in params),
             torch.cuda.current_stream().cuda_stream,
             model.training,
+            model._replay_state(),
         )
         if self.key != key:
             self.key = key
@@ -160,7 +179,7 @@ class _Execution:
         if training:
             if self.graph is None:
                 self.graph = _Training(model, args, params)
-            out = _Replay.apply(self.graph, model._eager, *args, *params)
+            out = _Replay.apply(self.graph, model, *args, *params)
             return out[0] if len(out) == 1 else out
         versions = tuple(p._version for p in params)
         if self.graph is None:
@@ -184,6 +203,12 @@ class CudaExecution:
             self.__dict__.pop(key, None)
         return super()._apply(fn, recurse)
 
+    def _capture_forward(self, *args: Tensor) -> Tensor | Tensors:
+        return self._eager(*args)
+
+    def _replay_state(self) -> tuple:
+        return ()
+
     def _replay_parameters(self) -> Tensors:
         return tuple(self.parameters())
 
@@ -193,7 +218,7 @@ class CudaExecution:
             return self._eager(*args)
         if torch.cuda.is_current_stream_capturing():
             self._external_capture = True
-            return self._eager(*args)
+            return self._capture_forward(*args)
         if (
             self.__dict__.get("_external_capture", False)
             or torch.is_autocast_enabled()

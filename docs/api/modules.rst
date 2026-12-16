@@ -58,6 +58,3 @@ Mirror-equivariant modules
 
 .. automodule:: rsl_rl.modules.se_distribution
    :members:
-
-.. automodule:: rsl_rl.modules.residual_se_mlp
-   :members:

@@ -363,3 +363,38 @@ def test_residual_se_mlp_projection() -> None:
     model.eval()
     torch.testing.assert_close(model(spec.apply(x)), spec.apply(model(x)), atol=1e-10, rtol=1e-10)
     torch.testing.assert_close(model.materialize()(x), model(x))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph replay requires CUDA")
+def test_residual_se_cuda_replay() -> None:
+    """Compare replay gradients and running statistics with the expanded residual network."""
+    import copy
+
+    from rsl_rl.modules import MirrorSpec, ResidualMLP, ResidualSEMLP
+
+    pytest.importorskip("triton")
+    torch.manual_seed(42)
+    spec = MirrorSpec.signed_permutation([1, 0, 2, 3], [-1, -1, -1, 1])
+    model = ResidualSEMLP(4, (2, 2), input_spec=spec, output_spec=spec, hidden_dim=16, num_blocks=1).cuda()
+    reference = copy.deepcopy(model)
+    x = torch.randn(3, 7, 4, device="cuda", requires_grad=True)
+    for _ in range(4):
+        model(x)
+        ResidualMLP.forward(reference, x)
+    loss = model(x).square().mean() + model(x + 1).mean()
+    expected = ResidualMLP.forward(reference, x).square().mean() + ResidualMLP.forward(reference, x + 1).mean()
+    torch.testing.assert_close(loss, expected)
+    grads = torch.autograd.grad(loss, (x, *model.parameters()))
+    target = torch.autograd.grad(expected, (x, *reference.parameters()))
+    torch.testing.assert_close(grads, target, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(model.state_dict(), reference.state_dict())
+    model.eval()
+    with torch.no_grad():
+        for _ in range(4):
+            model(x)
+        model.blocks[0].linear1.weight.mul_(0.5)
+        torch.testing.assert_close(model(x), model.materialize()(x), atol=1e-5, rtol=1e-5)
+        model.train()
+        for _ in range(5):
+            model(x)
+        assert model.blocks[0].norm1.num_batches_tracked.item() == 11

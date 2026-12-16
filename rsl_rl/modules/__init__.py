@@ -16,12 +16,11 @@ from .distribution import (
 from .mirror import MirrorSpec
 from .mlp import MLP, ResidualMLP
 from .normalization import EmpiricalDiscountedVariationNormalization, EmpiricalNormalization, SEEmpiricalNormalization
-from .residual_se_mlp import ResidualSEMLP, SEBatchNorm1d, SERMSNorm
 from .rnn import RNN, HiddenState
 from .se_cnn import SECNN
 from .se_distribution import SEGaussianDistribution, SESquashedGaussianDistribution
 from .se_gru import SEGRU
-from .se_mlp import SEMLP, SELinear
+from .se_mlp import SEMLP, ResidualSEMLP, SEBatchNorm1d, SELinear, SERMSNorm
 
 __all__ = [
     "CNN",
