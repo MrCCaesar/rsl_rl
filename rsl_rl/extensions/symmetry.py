@@ -50,16 +50,13 @@ class Symmetry:
             use_mirror_loss: Whether to add an auxiliary mirror loss term to the loss function.
             mirror_loss_coeff: Scaling factor applied to the mirror loss when :attr:`use_mirror_loss` is True.
         """
-        # Symmetry parameters
         self.env = env
         self.use_data_augmentation = use_data_augmentation
         self.use_mirror_loss = use_mirror_loss
         self.mirror_loss_coeff = mirror_loss_coeff
 
-        # Resolve the augmentation function
         self.data_augmentation_func = resolve_callable(data_augmentation_func)
 
-        # Inform the user if symmetry is configured only for logging
         if not (use_data_augmentation or use_mirror_loss):
             print("Symmetry not used for learning. We will use it for logging instead.")
 
@@ -74,13 +71,11 @@ class Symmetry:
         """
         if not self.use_data_augmentation:
             return
-        # Returned shape: [original_batch_size * num_aug, ...]
         batch.observations, batch.actions = self.data_augmentation_func(
             env=self.env,
             obs=batch.observations,
             actions=batch.actions,
         )
-        # Repeat the remaining rollout tensors to match the augmented observations/actions
         num_aug = int(batch.observations.batch_size[0] / original_batch_size)
         batch.old_actions_log_prob = batch.old_actions_log_prob.repeat(num_aug, 1)
         batch.values = batch.values.repeat(num_aug, 1)
@@ -97,20 +92,15 @@ class Symmetry:
         The returned loss is detached when :attr:`use_mirror_loss` is False so that it can be reported for logging
         without contributing to gradients.
         """
-        # Augment observations if the batch has not already been augmented
         if not self.use_data_augmentation:
             batch.observations, _ = self.data_augmentation_func(env=self.env, obs=batch.observations, actions=None)
 
-        # Action means predicted by the actor on the augmented observation batch
         mean_actions = actor(batch.observations.detach().clone())
 
-        # Mirror the original-slice action means using the augmentation function. We use the action means here rather
-        # than the sampled actions in ``batch.actions``, since the symmetry loss is defined on the policy mean.
         _, mean_actions_symm = self.data_augmentation_func(
             env=self.env, obs=None, actions=mean_actions[:original_batch_size]
         )
 
-        # MSE between the actor prediction on mirrored obs and the mirrored actor prediction on the original obs
         symmetry_loss = nn.functional.mse_loss(
             mean_actions[original_batch_size:],
             mean_actions_symm.detach()[original_batch_size:],
@@ -128,8 +118,6 @@ def resolve_symmetry_config(alg_cfg: dict, env: VecEnv) -> dict:
     Returns:
         The resolved algorithm configuration dictionary.
     """
-    # If using symmetry then pass the environment object
-    # Note: This is used by the symmetry function for handling different observation terms
     if "symmetry_cfg" in alg_cfg and alg_cfg["symmetry_cfg"] is not None:
         alg_cfg["symmetry_cfg"]["env"] = env
     else:

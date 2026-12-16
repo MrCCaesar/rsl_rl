@@ -77,10 +77,8 @@ class RandomNetworkDistillation(nn.Module):
             learning_rate: Learning rate for the RND optimizer.
             device: Device to use.
         """
-        # Initialize parent class
         super().__init__()
 
-        # Store parameters
         self.num_states = num_states
         self.obs_groups = obs_groups
         self.num_outputs = num_outputs
@@ -89,13 +87,11 @@ class RandomNetworkDistillation(nn.Module):
         self.state_normalization = state_normalization
         self.reward_normalization = reward_normalization
 
-        # Normalization of input gates
         if state_normalization:
             self.state_normalizer = EmpiricalNormalization(shape=[self.num_states], until=int(1.0e8)).to(self.device)
         else:
             self.state_normalizer = torch.nn.Identity()
 
-        # Normalization of intrinsic reward
         if reward_normalization:
             self.reward_normalizer = EmpiricalDiscountedVariationNormalization(shape=[], until=int(1.0e8)).to(
                 self.device
@@ -103,59 +99,45 @@ class RandomNetworkDistillation(nn.Module):
         else:
             self.reward_normalizer = torch.nn.Identity()
 
-        # Counter for the number of updates
         self.update_counter = 0
 
-        # Resolve weight schedule
         if weight_schedule is not None:
             self.weight_scheduler_params = weight_schedule
             self.weight_scheduler = getattr(self, f"_{weight_schedule['mode']}_weight_schedule")
         else:
             self.weight_scheduler = None
 
-        # Create network architecture
         self.predictor = MLP(num_states, num_outputs, predictor_hidden_dims, activation).to(self.device)
         self.target = MLP(num_states, num_outputs, target_hidden_dims, activation).to(self.device)
 
-        # Make target network not trainable
         self.target.eval()
 
-        # Optimizer for the predictor (the target is frozen)
         self.optimizer = torch.optim.Adam(self.predictor.parameters(), lr=learning_rate)
 
     def get_intrinsic_reward(self, obs: TensorDict) -> torch.Tensor:
         """Compute weighted intrinsic rewards from prediction error in embedding space."""
-        # Note: The counter is updated number of env steps per learning iteration
         self.update_counter += 1
-        # Extract the rnd state from the observation
         rnd_state = self.get_rnd_state(obs)
         rnd_state = self.state_normalizer(rnd_state)
-        # Obtain the embedding of the rnd state from the target and predictor networks
         target_embedding = self.target(rnd_state).detach()
         predictor_embedding = self.predictor(rnd_state).detach()
-        # Compute the intrinsic reward as the distance between the embeddings
         intrinsic_reward = torch.linalg.norm(target_embedding - predictor_embedding, dim=1)
-        # Normalize intrinsic reward
         intrinsic_reward = self.reward_normalizer(intrinsic_reward)
-        # Check the weight schedule
         if self.weight_scheduler is not None:
             self.weight = self.weight_scheduler(step=self.update_counter, **self.weight_scheduler_params)
         else:
             self.weight = self.initial_weight
-        # Scale intrinsic reward
         intrinsic_reward *= self.weight
 
         return intrinsic_reward
 
     def compute_loss(self, obs: TensorDict, masks: torch.Tensor | None = None) -> torch.Tensor:
         """Compute the predictor loss on valid observations when masks are provided."""
-        # Prepare the RND state; normalizer statistics are not updated here
         with torch.no_grad():
             rnd_state = self.get_rnd_state(obs)
             if masks is not None:
                 rnd_state = rnd_state[masks]
             rnd_state = self.state_normalizer(rnd_state)
-        # Predictor is trainable, target is frozen
         predicted_embedding = self.predictor(rnd_state)
         target_embedding = self.target(rnd_state).detach()
         return nn.functional.mse_loss(predicted_embedding, target_embedding)
@@ -166,7 +148,6 @@ class RandomNetworkDistillation(nn.Module):
 
     def train(self, mode: bool = True) -> RandomNetworkDistillation:
         """Set training mode for predictor and optional normalizers."""
-        # Set module into training mode
         self.predictor.train(mode)
         if self.state_normalization:
             self.state_normalizer.train(mode)
@@ -185,7 +166,6 @@ class RandomNetworkDistillation(nn.Module):
 
     def update_normalization(self, obs: TensorDict) -> None:
         """Update state-normalization statistics from observations."""
-        # Normalize the state
         if self.state_normalization:
             rnd_state = self.get_rnd_state(obs)
             self.state_normalizer.update(rnd_state)  # type: ignore
@@ -224,9 +204,7 @@ def resolve_rnd_config(alg_cfg: dict, obs: TensorDict, obs_groups: dict[str, lis
     Returns:
         The resolved algorithm configuration dictionary.
     """
-    # Resolve dimension of rnd gated state
     if "rnd_cfg" in alg_cfg and alg_cfg["rnd_cfg"] is not None:
-        # Get dimension of rnd gated state
         num_rnd_state = 0
         for obs_group in obs_groups["rnd_state"]:
             if len(obs[obs_group].shape) != 2:
@@ -234,10 +212,8 @@ def resolve_rnd_config(alg_cfg: dict, obs: TensorDict, obs_groups: dict[str, lis
                     f"The RND module only supports 1D observations, got shape {obs[obs_group].shape} for '{obs_group}'."
                 )
             num_rnd_state += obs[obs_group].shape[-1]
-        # Add rnd gated state to config
         alg_cfg["rnd_cfg"]["num_states"] = num_rnd_state
         alg_cfg["rnd_cfg"]["obs_groups"] = obs_groups
-        # Scale down the rnd weight with timestep
         alg_cfg["rnd_cfg"]["weight"] *= env.unwrapped.step_dt  # type: ignore
         weight_schedule = alg_cfg["rnd_cfg"].get("weight_schedule")
         if weight_schedule is not None and "final_value" in weight_schedule:

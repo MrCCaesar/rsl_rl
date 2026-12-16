@@ -1069,3 +1069,173 @@ Depending on the algorithm and extensions used, RSL-RL expects different observa
 
 Incomplete or incorrect configurations are handled in :func:`~rsl_rl.utils.utils.resolve_obs_groups`, which provides 
 detailed information on how errors are resolved.
+
+
+Mirror-equivariant models
+-------------------------
+
+For a task with left-right reflection symmetry, set each model's
+``equivariance_cfg`` to describe how its observations and actions transform.
+The network shares parameters across mirror pairs. The algorithm's
+``symmetry_cfg`` independently controls data augmentation and mirror loss.
+Leave that extension disabled for recurrent PPO.
+
+For example, suppose a policy frame contains two coordinates exchanged by
+reflection, a lateral velocity that changes sign and an invariant height.
+The following configuration uses two frames in chronological order, two
+actions that exchange and change sign, and a privileged scalar for the critic.
+
+.. code-block:: python
+
+   from rsl_rl.modules import MirrorSpec
+
+   frame = MirrorSpec.concat(
+       MirrorSpec.paired(2),
+       MirrorSpec.signed_permutation([0], [-1]),
+       MirrorSpec.identity(1),
+   )
+   reflection = {
+       "observations": {
+           "policy": frame.repeat(2).to_dict(),
+           "privileged": MirrorSpec.identity(1).to_dict(),
+       },
+       "actions": MirrorSpec.signed_permutation([1, 0], [-1, -1]).to_dict(),
+   }
+   obs_groups = {"actor": ["policy"], "critic": ["policy", "privileged"]}
+   common = {
+       "equivariance_cfg": reflection,
+       "hidden_dims": [128, 64],
+       "activation": "elu",
+       "obs_normalization": True,
+   }
+   actor = {
+       **common,
+       "class_name": "SEMLPModel",
+       "distribution_cfg": {"class_name": "SEGaussianDistribution", "init_std": 1.0},
+   }
+   critic = {**common, "class_name": "SEMLPModel"}
+
+The standard ``critic`` keeps its state value invariant even when it shares the
+actor's reflection rules. For a custom deterministic head such as
+``obs_set="value"``, omit ``actions`` from its ``equivariance_cfg`` to keep the
+output invariant. Including ``actions`` makes the output follow the action mirror.
+
+For a vector ``x``, coordinate ``i`` reflects to
+``signs[i] * x[permutation[i]]``. Applying the rule twice must recover the
+input. Match the actual coordinate order of each TensorDict key. Each model
+selects its keys using ``obs_groups``. Pairing within hidden layers requires
+positive even total widths. Observation normalization defaults to off.
+Enabling it merges the moments of each vector batch and its reflection.
+Use the same reflection rules when restoring a checkpoint.
+
+For SAC, replace the distribution and use an action-value critic.
+Each critic output stays invariant when both observation and action reflect.
+This applies to scalar values and to individual logits in categorical SAC.
+
+.. code-block:: python
+
+   sac_actor = {
+       **actor,
+       "distribution_cfg": {"class_name": "SquashedGaussianDistribution", "action_range": (-1.0, 1.0)},
+   }
+   sac_critic = {**common, "class_name": "QSEMLPModel"}
+
+The actor ties the Gaussian scales for paired actions in PPO. In SAC the
+scale head permutes without sign changes. Action intervals must map onto
+each other under the configured signed permutation. Ordinary and SE models
+can be mixed. Only SE components enforce reflection constraints.
+
+For visual inputs, add an image key with ``{"flip": "horizontal"}`` to the
+observation rules and include the key in the desired observation groups.
+Use ``SECNNModel`` for actors and PPO critics and ``QSECNNModel`` for SAC critics.
+For a 32 by 32 input the following encoder has aligned horizontal grids.
+
+.. code-block:: python
+
+   reflection["observations"]["depth"] = {"flip": "horizontal"}
+   visual_groups = {"actor": ["policy", "depth"], "critic": ["policy", "privileged", "depth"]}
+   encoder = {"output_channels": [16, 32], "kernel_size": [4, 3], "stride": 2, "norm": "none"}
+   visual_actor = {**actor, "class_name": "SECNNModel", "cnn_cfg": encoder}
+   visual_critic = {**critic, "class_name": "SECNNModel", "cnn_cfg": encoder}
+
+Use even channel counts, ``norm="none"`` and flattened encoder outputs. A
+horizontal sliding window must cover the same positions in reverse after
+reflection. With symmetric padding, the remainder of
+``(width + 2 * padding - dilation * (kernel_size - 1) - 1) % stride``
+must be zero for each convolution and local pooling layer. Global average
+and maximum pooling are supported.
+
+For recurrent PPO, select ``SEGRUModel`` with vector observation groups.
+Set ``rnn_hidden_dim`` to a positive even width. Hidden states exchange
+adjacent coordinates without reversing time. SAC does not support recurrent
+models. Export the deterministic actor through the runner's existing
+``export_policy_to_jit`` and ``export_policy_to_onnx`` methods. Both paths
+materialize standard layers. TorchScript keeps recurrent state internally
+and exposes ``reset()``. ONNX takes ``h_in`` and returns ``h_out``.
+
+These networks implement the mirror constraints from
+`SWAP <https://arxiv.org/abs/2606.19928>`_ for actor-critic training.
+
+CUDA execution
+~~~~~~~~~~~~~~
+
+For repeated, fixed-shape FP32 calls on one CUDA device, the SE modules
+automatically reuse expanded weights during inference. SEGRU packs the
+weights for cuDNN and supplies its own zero initial state only when the
+caller omits the hidden state. SEMLP and SECNN capture the dense inference
+path after three matching calls. Use standard optimizer steps or in-place
+updates under ``torch.no_grad()`` so tensor version counters invalidate the
+cache. Direct writes through ``.data`` bypass those counters.
+
+With gradients enabled, the modules capture the forward and backward
+computations separately, including the differentiable weight expansion.
+Calls retain independent outputs. Reusing a module before backward can
+require replaying a forward pass to restore its activations. Each module
+keeps one training graph and one inference shape at most. Switching shapes
+or streams can repeat the warm-up. Allow for capture time and extra CUDA
+memory when comparing short workloads.
+
+CPU, automatic mixed precision, distributed training, and
+``torch.compile`` use the regular tensor implementation. When an outer CUDA
+graph captures a module, it owns subsequent execution of that module
+without nested replay. Exported policies continue to use standard layers.
+
+``CudaGraphCallable`` releases inner caches after warm-up or capture. For
+native PyTorch capture, enter the cleanup scope first so it exits after CUDA
+finishes capturing, even if you only call ``replay()`` afterward.
+
+.. code-block:: python
+
+   import torch
+   from rsl_rl.utils import CudaGraphCallable
+
+   graph = torch.cuda.CUDAGraph()
+   with CudaGraphCallable.capture_scope(), torch.cuda.graph(graph):
+       output = model(x)
+   graph.replay()
+
+Without the scope, cleanup waits for the next uncaptured model call.
+
+When switching a warmed-up model to compiled execution, use
+``rsl_rl.utils.compile_model(model, "default")`` to release existing SE
+caches, including those on nested modules. Calling ``torch.compile``
+directly skips this cleanup.
+
+Residual policies for SAC
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+To keep the FlashSAC residual layout, select the following networks on the
+vector models shown above. The model supplies the input and output reflections,
+including the action coordinates for each Q network.
+
+.. code-block:: python
+
+   sac_actor["network_cfg"] = {"class_name": "ResidualSEMLP", "hidden_dim": 128, "num_blocks": 2}
+   sac_critic["network_cfg"] = {"class_name": "ResidualSEMLP", "hidden_dim": 256, "num_blocks": 2}
+   sac_actor["obs_normalization"] = sac_critic["obs_normalization"] = False
+
+Each block expands by a factor of four by default. Batch normalization combines
+the moments of a batch and its mirror without materializing a doubled batch.
+The final RMS normalization shares scales within each hidden pair. SAC projects
+the expanded linear rows after optimizer updates. The residual network uses
+its own input normalization and runs in the enclosing SAC CUDA graph when enabled.

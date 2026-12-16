@@ -11,6 +11,8 @@ from __future__ import annotations
 import torch
 from torch import nn
 
+from rsl_rl.modules.mirror import MirrorSpec
+
 
 class EmpiricalNormalization(nn.Module):
     """Normalize mean and variance of values based on empirical values."""
@@ -60,7 +62,6 @@ class EmpiricalNormalization(nn.Module):
         mean_x = torch.mean(x, dim=0, keepdim=True)
 
         if torch.distributed.is_initialized():
-            # Compute the global mean first, then combine the local variances around that mean
             local_mean_x = mean_x
             torch.distributed.all_reduce(count_x)
             mean_sum_x = mean_x * x.shape[0]
@@ -70,6 +71,9 @@ class EmpiricalNormalization(nn.Module):
             torch.distributed.all_reduce(var_sum_x)
             var_x = var_sum_x / count_x
 
+        self._merge(count_x, mean_x, var_x)
+
+    def _merge(self, count_x: torch.Tensor, mean_x: torch.Tensor, var_x: torch.Tensor) -> None:
         self.count += count_x
         rate = count_x / self.count
         delta_mean = mean_x - self._mean
@@ -81,6 +85,21 @@ class EmpiricalNormalization(nn.Module):
     def inverse(self, y: torch.Tensor) -> torch.Tensor:
         """De-normalize values based on empirical values."""
         return y * (self._std + self.eps) + self._mean  # type: ignore
+
+
+class SEEmpiricalNormalization(EmpiricalNormalization):
+    """Merge the statistics of each observation batch and its mirror."""
+
+    def __init__(self, spec: MirrorSpec, eps: float = 1e-2, until: int | None = None) -> None:
+        """Use the same sample budget as the unaugmented stream."""
+        super().__init__(len(spec), eps, until)
+        self.register_buffer("indices", torch.tensor(spec.permutation, dtype=torch.long), persistent=False)
+        self.register_buffer("signs", torch.Tensor(spec.signs), persistent=False)
+
+    def _merge(self, count_x: torch.Tensor, mean_x: torch.Tensor, var_x: torch.Tensor) -> None:
+        mirrored = mean_x.index_select(-1, self.indices) * self.signs
+        variance = (var_x + var_x.index_select(-1, self.indices)) * 0.5 + ((mean_x - mirrored) * 0.5).square()
+        super()._merge(count_x, (mean_x + mirrored) * 0.5, variance)
 
 
 class EmpiricalDiscountedVariationNormalization(nn.Module):
@@ -107,12 +126,9 @@ class EmpiricalDiscountedVariationNormalization(nn.Module):
     def forward(self, rew: torch.Tensor) -> torch.Tensor:
         """Normalize rewards using the running std of discounted returns."""
         if self.training:
-            # Update discounted rewards
             avg = self.disc_avg.update(rew)
-            # Update moments from discounted rewards
             self.emp_norm.update(avg)
 
-        # Normalize rewards with the empirical std
         if self.emp_norm._std > 0:  # type: ignore
             return rew / self.emp_norm._std  # type: ignore
         else:

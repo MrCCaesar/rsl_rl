@@ -48,7 +48,6 @@ class Logger:
         self.writer: LogWriter | None = None
         self.uploaded_videos: set[pathlib.Path] = set()
 
-        # Create buffers
         self.ep_extras = []
         self.images: dict[str, torch.Tensor] = {}
         self.step_buffers: dict[str, deque] = {}
@@ -57,8 +56,6 @@ class Logger:
         self.cur_episode_length = torch.zeros(self.num_envs, dtype=torch.float, device=self.device)
         self._pending_sums: list[tuple[torch.Tensor, torch.Tensor]] = []
 
-        # Decide whether to disable logging
-        # Note: We only log from the process with rank 0 (main process)
         self.disable_logs = is_distributed and gpu_global_rank != 0
 
     def init_logging_writer(self) -> None:
@@ -74,7 +71,6 @@ class Logger:
             logger_cfg = self.cfg.get("logger", "tensorboard")
             writer_name = logger_cfg if isinstance(logger_cfg, str) else logger_cfg["class_name"]
 
-            # Handle deprecated plain string logger types for W&B and Neptune
             if writer_name == "wandb" and isinstance(logger_cfg, str):
                 warnings.warn(
                     "cfg['logger'] = 'wandb' is deprecated. "
@@ -104,10 +100,8 @@ class Logger:
         else:
             self.writer = None
 
-        # Save code state
         files_to_upload = self._store_code_state()
 
-        # Upload configuration and code state to external logging service if supported
         if isinstance(self.writer, LogWriter):
             self.writer.store_config(self.env_cfg, self.cfg)
             for path in files_to_upload:
@@ -127,7 +121,6 @@ class Logger:
                 self.ep_extras.append(extras["log"])
             self.images.update(extras.get("images", {}))
 
-            # Update step stats and episode length
             for key, value in step_dict.items():
                 if key not in self.cur_step_sums:
                     self._flush_pending_sums()
@@ -137,7 +130,6 @@ class Logger:
                 self.cur_step_sums[key] += value.detach().reshape(-1)
             self.cur_episode_length += 1
 
-            # Record and reset episode sums for completed episodes
             done_mask = dones.reshape(-1) > 0
             sums = [*self.cur_step_sums.values(), self.cur_episode_length]
             self._pending_sums.append((done_mask, torch.stack(sums)))
@@ -180,15 +172,11 @@ class Logger:
             self.tot_timesteps += collection_size
             self.tot_time += iteration_time
 
-            # Log episode extras
             extras_string = ""
             if self.ep_extras:
-                # Iterate over all keys in the episode info dictionary
                 for key in dict.fromkeys(k for ep_info in self.ep_extras for k in ep_info):
                     infotensor = torch.tensor([], device=self.device)
-                    # Iterate over all steps
                     for ep_info in self.ep_extras:
-                        # Handle missing, scalar, and zero dimensional tensors
                         if key not in ep_info:
                             continue
                         if not isinstance(ep_info[key], torch.Tensor):
@@ -204,7 +192,6 @@ class Logger:
                         self.writer.add_scalar("Episode/" + key, value, it)  # type: ignore
                         extras_string += f"""{f"Mean episode {key}:":>{pad}} {value:.4f}\n"""
 
-            # Log the latest image of each tag
             for tag, image in self.images.items():
                 image = torch.as_tensor(image).cpu()
                 if image.is_floating_point():
@@ -212,19 +199,16 @@ class Logger:
                 self.writer.add_image(tag, image.numpy(), it, dataformats="HWC")
             self.images.clear()
 
-            # Log losses and stats
             for key, value in loss_dict.items():
                 self.writer.add_scalar(f"Loss/{key}", value, it)
             for key, value in stats_dict.items():
                 self.writer.add_scalar(key, value, it)
 
-            # Log performance
             fps = int(collection_size / (collect_time + learn_time))
             self.writer.add_scalar("Performance/steps_per_second", fps, it)
             self.writer.add_scalar("Performance/collection_time", collect_time, it)
             self.writer.add_scalar("Performance/learning_time", learn_time, it)
 
-            # Log episode stats and length
             self._flush_pending_sums()
             episode_stats = {key: statistics.mean(buffer) for key, buffer in self.step_buffers.items() if buffer}
             for key, value in episode_stats.items():
@@ -240,15 +224,12 @@ class Logger:
                         "Training/mean_episode_length/time", statistics.mean(self.length_buffer), int(self.tot_time)
                     )
 
-            # Print to console
             log_string = f"""{"#" * width}\n"""
             log_string += f"""\033[1m{f" Learning iteration {it}/{total_it} ".center(width)}\033[0m \n\n"""
 
-            # Print run name if provided
             run_name = self.cfg.get("run_name")
             log_string += f"""{"Run name:":>{pad}} {run_name}\n""" if run_name else ""
 
-            # Print performance
             log_string += (
                 f"""{"Total steps:":>{pad}} {self.tot_timesteps} \n"""
                 f"""{"Steps per second:":>{pad}} {fps:.0f} \n"""
@@ -256,27 +237,22 @@ class Logger:
                 f"""{"Learning time:":>{pad}} {learn_time:.3f}s \n"""
             )
 
-            # Print losses
             for key, value in loss_dict.items():
                 log_string += f"""{f"Mean {key} loss:":>{pad}} {value:.4f}\n"""
 
-            # Print episode stats and length
             for key, value in episode_stats.items():
                 name = key.split("/", 1)[-1].replace("_", " ").capitalize()
                 log_string += f"""{f"{name}:":>{pad}} {value:.2f}\n"""
             if len(self.length_buffer) > 0:
                 log_string += f"""{"Mean episode length:":>{pad}} {statistics.mean(self.length_buffer):.2f}\n"""
 
-            # Print stats
             for key, value in stats_dict.items():
                 name = key.split("/", 1)[-1].replace("_", " ").capitalize()
                 log_string += f"""{f"{name}:":>{pad}} {value:.4g}\n"""
 
-            # Print episode extras
             if not print_minimal:
                 log_string += extras_string
 
-            # Print footer
             done_it = it + 1 - start_it
             remaining_it = total_it - start_it - done_it
             eta = self.tot_time / done_it * remaining_it
@@ -288,14 +264,12 @@ class Logger:
             )
             print(log_string)
 
-            # Upload new videos to external logging service if supported
             if isinstance(self.writer, LogWriter):
                 for video in pathlib.Path(self.log_dir).rglob("*.mp4"):  # type: ignore
                     if video not in self.uploaded_videos:
                         self.writer.save_video(video, it)
                         self.uploaded_videos.add(video)
 
-            # Clear extras buffer
             self.ep_extras.clear()
 
     def save_model(self, path: str, it: int) -> None:
@@ -319,7 +293,6 @@ class Logger:
         if self.log_dir is not None and not self.disable_logs:
             git_log_dir = os.path.join(self.log_dir, "git")
             os.makedirs(git_log_dir, exist_ok=True)
-            # Iterate over all repositories to log
             for repository_file_path in self.git_status_repos:
                 try:
                     repo = git.Repo(repository_file_path, search_parent_directories=True)
@@ -328,13 +301,10 @@ class Logger:
                 except Exception:
                     print(f"Could not find git repository in {repository_file_path}. Skipping.")
                     continue
-                # Get the name of the repository
                 repo_name = pathlib.Path(repo.working_dir).name
                 diff_file_name = os.path.join(git_log_dir, f"{repo_name}.diff")
-                # Check if the diff file already exists
                 if os.path.isfile(diff_file_name):
                     continue
-                # Write the diff file
                 print(f"Storing git diff for '{repo_name}' in: {diff_file_name}")
                 with open(diff_file_name, "x", encoding="utf-8") as f:
                     content = (
@@ -343,6 +313,5 @@ class Logger:
                         f"--- git diff ---\n{repo.git.diff(t)}"
                     )
                     f.write(content)
-                # Add the file path to the list of files to be uploaded
                 files_to_upload.append(diff_file_name)
         return files_to_upload

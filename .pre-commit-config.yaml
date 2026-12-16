@@ -29,3 +29,10 @@ repos:
           # - --remove-header    # Remove existing license headers. Useful when updating license.
           - --license-filepath
           - .github/LICENSE_HEADER.txt
+  - repo: local
+    hooks:
+      - id: no-python-comments
+        name: Reject Python comments
+        entry: python scripts/check_comments.py
+        language: python
+        types_or: [python, pyi]

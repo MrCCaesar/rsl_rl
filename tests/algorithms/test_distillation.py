@@ -83,7 +83,6 @@ class TestDistillationLoss:
             assert stats == {"Optimizer/learning_rate": alg.learning_rate}
             losses.append(loss_dict["behavior"])
 
-        # Loss should generally decrease; allow some noise — check first vs last
         assert losses[-1] < losses[0], f"Loss should decrease over updates, got {losses[0]:.4f} -> {losses[-1]:.4f}"
 
     def test_gradient_accumulation_step_count(self) -> None:
@@ -160,7 +159,6 @@ class TestDistillationLoss:
             for step in range(NUM_STEPS):
                 with torch.inference_mode():
                     alg.act(obs)
-                    # Environment 0 is done in the middle of the rollout
                     dones = torch.tensor([float(step == NUM_STEPS // 2), 0.0, 0.0, 0.0])
                     alg.process_env_step(obs, torch.zeros(NUM_ENVS), dones, {})
             hidden_state = [h.clone() for h in teacher.get_hidden_state()]

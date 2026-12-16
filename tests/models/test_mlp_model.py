@@ -113,7 +113,6 @@ class TestObsGroupConcatenation:
         model = MLPModel(obs, obs_groups, "actor", 1, hidden_dims=[8])
 
         latent = model.get_latent(obs)
-        # First 3 dims should be 1.0 (group_a), next 4 should be 2.0 (group_b)
         assert torch.allclose(latent[:, :3], torch.ones(2, 3))
         assert torch.allclose(latent[:, 3:], torch.ones(2, 4) * 2)
 
@@ -259,3 +258,301 @@ def test_composed_network_distribution_initialization(distribution: str, network
     assert outputs.shape == (NUM_ENVS, NUM_ACTIONS)
     assert torch.isfinite(outputs).all()
     torch.jit.script(model.eval().as_jit())
+
+
+def test_mirror_history_and_validation() -> None:
+    """Preserve time order and reject invalid mirror rules."""
+    from rsl_rl.modules import MirrorSpec
+
+    frame = MirrorSpec.concat(MirrorSpec.paired(2), MirrorSpec.signed_permutation([0], [-1]))
+    history = frame.repeat(2)
+    x = torch.arange(6)
+    assert history.apply(x).tolist() == [1, 0, -2, 4, 3, -5]
+    assert torch.equal(history.apply(history.apply(x)), x)
+    assert MirrorSpec.signed_permutation(**history.to_dict()) == history
+    with pytest.raises(ValueError):
+        MirrorSpec.signed_permutation([1, 0], [-1, 1])
+    with pytest.raises(ValueError):
+        MirrorSpec.signed_permutation([0, 0], [1, 1])
+    with pytest.raises(ValueError):
+        MirrorSpec.paired(3)
+
+
+def test_se_mlp_survives_optimizer_step() -> None:
+    """Check the output sign, invariant bias and gradients in double precision."""
+    from rsl_rl.modules import SEMLP, MirrorSpec
+
+    spec = MirrorSpec.signed_permutation([1, 0, 2, 3], [-1, -1, -1, 1])
+    model = SEMLP(4, 4, input_spec=spec, output_spec=spec, hidden_dims=[8, 6]).double()
+    x = torch.randn(5, 4, dtype=torch.float64)
+    optimizer = torch.optim.Adam(model.parameters())
+    model(x).square().sum().backward()
+    assert all(p.grad is not None and p.grad.isfinite().all() for p in model.parameters())
+    optimizer.step()
+    torch.testing.assert_close(model(spec.apply(x)), spec.apply(model(x)), atol=1e-10, rtol=1e-10)
+
+
+@pytest.mark.parametrize("role", ["critic", "value"])
+def test_se_group_order_and_privileged_values(role: str) -> None:
+    """Combine differently transformed groups in configured order."""
+    from rsl_rl.models import SEMLPModel
+    from rsl_rl.modules import MirrorSpec
+
+    obs = make_obs(4, 8)
+    obs["privileged"] = torch.randn(4, 1)
+    groups = {role: ["privileged", "policy"]}
+    rules = {"policy": MirrorSpec.paired(8), "privileged": MirrorSpec.signed_permutation([0], [-1])}
+    model = SEMLPModel(obs, groups, role, 1, equivariance_cfg={"observations": rules}, hidden_dims=[8])
+    mirrored = obs.clone()
+    for key, rule in rules.items():
+        mirrored[key] = rule.apply(obs[key])
+    torch.testing.assert_close(model(obs), model(mirrored), atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("role", ["student", "teacher", "policy"])
+def test_se_deterministic_actions(role: str) -> None:
+    """Apply the action mirror to deterministic policies."""
+    from rsl_rl.models import SEMLPModel
+    from rsl_rl.modules import MirrorSpec
+
+    obs = make_obs(4, 8)
+    policy, actions = MirrorSpec.paired(8), MirrorSpec.paired(2)
+    cfg = {"observations": {"policy": policy}, "actions": actions}
+    model = SEMLPModel(obs, {role: ["policy"]}, role, 2, equivariance_cfg=cfg, hidden_dims=[8])
+    mirrored = obs.clone()
+    mirrored["policy"] = policy.apply(obs["policy"])
+    torch.testing.assert_close(model(mirrored), actions.apply(model(obs)))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph replay requires CUDA")
+def test_se_cuda_replay_multiple_forwards() -> None:
+    """Keep outputs, saved activations and returned gradients independent across calls."""
+    import copy
+
+    from rsl_rl.modules import SEMLP, MirrorSpec
+
+    spec = MirrorSpec.signed_permutation([1, 0, 2, 3], [-1, -1, -1, 1])
+    model = SEMLP(4, 4, input_spec=spec, output_spec=spec, hidden_dims=[16]).cuda()
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+    x = torch.randn(8, 4, device="cuda", requires_grad=True)
+    with torch.inference_mode():
+        for _ in range(5):
+            model(x)
+    for _ in range(3):
+        model(x).sum().backward()
+    for _ in range(2):
+        optimizer.zero_grad()
+        y = torch.randn_like(x, requires_grad=True)
+        first = model(x)
+        second = model(y)
+        inputs = (x, y, *model.parameters())
+        actual = torch.autograd.grad(first.square().sum() + second.sum(), inputs)
+        expected = torch.autograd.grad(model._eager(x).square().sum() + model._eager(y).sum(), inputs)
+        torch.testing.assert_close(actual, expected)
+        for p, g in zip(model.parameters(), actual[2:]):
+            p.grad = g
+        optimizer.step()
+        with torch.no_grad():
+            torch.testing.assert_close(model(x), model._eager(x))
+    with torch.no_grad():
+        torch.testing.assert_close(copy.deepcopy(model)(x), model._eager(x))
+        torch.testing.assert_close(model(x[:2]), model._eager(x[:2]))
+
+
+def _warm_se_mlp() -> tuple[torch.nn.Module, torch.Tensor]:
+    from rsl_rl.modules import SEMLP, MirrorSpec
+
+    spec = MirrorSpec.paired(4)
+    model = SEMLP(4, 4, input_spec=spec, output_spec=spec, hidden_dims=[16]).cuda()
+    x = torch.randn(8, 4, device="cuda")
+    for _ in range(4):
+        model(x).sum().backward()
+        with torch.no_grad():
+            model(x)
+    return model, x
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph replay requires CUDA")
+@pytest.mark.parametrize("warmup", [0, 1, None])
+def test_se_external_capture_releases_graphs(warmup: int | None) -> None:
+    """Drop both internal graphs when an outer graph takes over."""
+    import weakref
+
+    from rsl_rl.utils import CudaGraphCallable
+
+    model, x = _warm_se_mlp()
+    training = weakref.ref(model._training_cache.graph)
+    inference = weakref.ref(model._inference_cache.graph)
+    with torch.no_grad():
+        if warmup is None:
+            graph = torch.cuda.CUDAGraph()
+            with CudaGraphCallable.capture_scope(), torch.cuda.graph(graph):
+                output = model(x)
+            x.add_(1)
+            graph.replay()
+        else:
+            outer = CudaGraphCallable(lambda arg: {"y": model(arg)}, "cuda", num_warmup=warmup)
+            outer(x)
+            outer(x)
+            assert outer.graph is not None
+            x.add_(1)
+            output = outer(x)["y"]
+        assert training() is None and inference() is None
+        torch.testing.assert_close(output, model._eager(x))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph replay requires CUDA")
+def test_se_compile_releases_graphs() -> None:
+    """Release existing graphs on nested SE modules when switching to compilation."""
+    import weakref
+
+    from rsl_rl.utils import compile_model
+
+    layer, _ = _warm_se_mlp()
+    training = weakref.ref(layer._training_cache.graph)
+    inference = weakref.ref(layer._inference_cache.graph)
+    compile_model(torch.nn.Sequential(layer), "default")
+    assert training() is None and inference() is None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph replay requires CUDA")
+def test_residual_se_outer_graph_eval_gradient() -> None:
+    """Keep the eval gradient when the same outer graph updates BatchNorm before backward."""
+    import copy
+
+    from rsl_rl.modules import MirrorSpec, ResidualSEMLP
+    from rsl_rl.utils import CudaGraphCallable
+
+    pytest.importorskip("triton")
+    torch.manual_seed(42)
+    spec = MirrorSpec.paired(4)
+    model = (
+        ResidualSEMLP(4, 4, input_spec=spec, output_spec=spec, hidden_dim=16, num_blocks=1, batch_norm_momentum=0.5)
+        .cuda()
+        .requires_grad_(False)
+    )
+    reference = copy.deepcopy(model).eval()
+
+    def step(x: torch.Tensor) -> dict[str, torch.Tensor]:
+        z = x.detach().requires_grad_(True)
+        loss = model.eval()(z).square().mean()
+        with torch.no_grad():
+            model.train()(5 * x + 10)
+        return {"grad": torch.autograd.grad(loss, z)[0]}
+
+    outer = CudaGraphCallable(step, "cuda", num_warmup=1)
+    for _ in range(3):
+        x = torch.randn(32, 4, device="cuda", requires_grad=True)
+        reference.load_state_dict(model.state_dict())
+        (expected,) = torch.autograd.grad(reference._eager(x).square().mean(), x)
+        torch.testing.assert_close(outer(x.detach())["grad"], expected, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph replay requires CUDA")
+@pytest.mark.parametrize("autocast", [False, True])
+@torch.no_grad()
+def test_residual_se_capture_fallback(autocast: bool) -> None:
+    """Release a cached residual graph even when the outer graph needs the eager path."""
+    import weakref
+
+    from rsl_rl.modules import MirrorSpec, ResidualSEMLP
+    from rsl_rl.utils import CudaGraphCallable
+
+    pytest.importorskip("triton")
+    spec = MirrorSpec.paired(4)
+    model = ResidualSEMLP(4, 4, input_spec=spec, output_spec=spec, hidden_dim=16, num_blocks=1).cuda().eval()
+    x = torch.randn(8193, 4, device="cuda")
+    for _ in range(4):
+        model(x[:8192])
+    cached = weakref.ref(model._inference_cache.graph)
+    outer = CudaGraphCallable(lambda arg: {"y": model(arg)}, "cuda", num_warmup=1)
+    with torch.autocast("cuda", enabled=autocast):
+        arg = x[:32] if autocast else x
+        outer(arg)
+        assert cached() is None
+        torch.testing.assert_close(outer(arg)["y"], model._eager(arg))
+    model(x[:8192])
+    assert "_inference_cache" not in vars(model)
+
+
+def test_residual_se_mlp_projection() -> None:
+    """Project expanded rows and retain symmetry with signed inputs and outputs."""
+    from rsl_rl.modules import MirrorSpec, ResidualSEMLP, SELinear
+
+    spec = MirrorSpec.signed_permutation([1, 0, 2, 3], [-1, -1, -1, 1])
+    model = ResidualSEMLP(4, 4, input_spec=spec, output_spec=spec, hidden_dim=8).double()
+    assert model.input_layer.bias is None
+    optimizer = torch.optim.Adam(model.parameters())
+    x = torch.randn(32, 4, dtype=torch.float64) + torch.arange(4)
+    model(x).square().sum().backward()
+    optimizer.step()
+    with torch.no_grad():
+        model.output_layer.weight[:, 0].mul_(2)
+        expected = torch.nn.functional.normalize(model.output_layer.expanded()[0], dim=1, eps=1e-8)
+    model.normalize_parameters()
+    torch.testing.assert_close(model.output_layer.expanded()[0], expected)
+    for layer in model.modules():
+        if isinstance(layer, SELinear):
+            weights, _ = layer.expanded()
+            torch.testing.assert_close(weights.norm(dim=1), torch.ones_like(weights[:, 0]))
+    model.eval()
+    torch.testing.assert_close(model(spec.apply(x)), spec.apply(model(x)), atol=1e-10, rtol=1e-10)
+    torch.testing.assert_close(model.materialize()(x), model(x))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph replay requires CUDA")
+def test_residual_se_cuda_replay() -> None:
+    """Compare replay gradients and running statistics with the expanded residual network."""
+    import copy
+
+    from rsl_rl.modules import MirrorSpec, ResidualMLP, ResidualSEMLP
+
+    pytest.importorskip("triton")
+    torch.manual_seed(42)
+    spec = MirrorSpec.signed_permutation([1, 0, 2, 3], [-1, -1, -1, 1])
+    model = ResidualSEMLP(4, (2, 2), input_spec=spec, output_spec=spec, hidden_dim=16, num_blocks=1).cuda()
+    reference = copy.deepcopy(model)
+    x = torch.randn(3, 7, 4, device="cuda", requires_grad=True)
+    for _ in range(4):
+        model(x)
+        ResidualMLP.forward(reference, x)
+    loss = model(x).square().mean() + model(x + 1).mean()
+    expected = ResidualMLP.forward(reference, x).square().mean() + ResidualMLP.forward(reference, x + 1).mean()
+    torch.testing.assert_close(loss, expected)
+    model.eval()
+    pending = model(x).sum()
+    grads = torch.autograd.grad(loss, (x, *model.parameters()))
+    target = torch.autograd.grad(expected, (x, *reference.parameters()))
+    torch.testing.assert_close(grads, target, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(model.state_dict(), reference.state_dict())
+    reference.eval()
+    expected = ResidualMLP.forward(reference, x).sum()
+    torch.testing.assert_close(torch.autograd.grad(pending, x), torch.autograd.grad(expected, x))
+    loss = sum(model(x).square().mean() for _ in range(4))
+    assert model._training_cache.graph is not None
+    expected = 4 * ResidualMLP.forward(reference, x).square().mean()
+    grads = torch.autograd.grad(loss, (x, *model.parameters()))
+    target = torch.autograd.grad(expected, (x, *reference.parameters()))
+    torch.testing.assert_close(grads, target, atol=1e-5, rtol=1e-5)
+    loss = model(x).sum()
+    with torch.no_grad():
+        model.train()(5 * x + 10)
+    model.eval()
+    torch.testing.assert_close(model(x), model._eager(x), atol=1e-5, rtol=1e-5)
+    model.train()
+    (first,) = torch.autograd.grad(loss, x, retain_graph=True)
+    (grad,) = torch.autograd.grad(loss, x, create_graph=True)
+    (ref_grad,) = torch.autograd.grad(ResidualMLP.forward(reference, x).sum(), x, create_graph=True)
+    torch.testing.assert_close(first, ref_grad)
+    torch.testing.assert_close(grad, ref_grad)
+    torch.testing.assert_close(torch.autograd.grad(grad.sum(), x), torch.autograd.grad(ref_grad.sum(), x))
+    model.eval()
+    with torch.no_grad():
+        for _ in range(4):
+            model(x)
+        model.blocks[0].linear1.weight.mul_(0.5)
+        torch.testing.assert_close(model(x), model.materialize()(x), atol=1e-5, rtol=1e-5)
+        model.train()
+        for _ in range(5):
+            model(x)
+        assert model.blocks[0].norm1.num_batches_tracked.item() == 12

@@ -29,7 +29,6 @@ class WandbLogWriter(SummaryWriter, LogWriter):
             raise ModuleNotFoundError("wandb package is required to log to Weights and Biases.")
         super().__init__(log_dir, flush_secs=10)
 
-        # Get the run name
         run_name = os.path.split(log_dir)[-1]
 
         try:
@@ -37,7 +36,6 @@ class WandbLogWriter(SummaryWriter, LogWriter):
         except KeyError:
             entity = None
 
-        # Initialize wandb
         wandb.init(
             project=project_name,
             entity=entity,

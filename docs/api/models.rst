@@ -24,3 +24,9 @@ CNN Model
    :members:
    :undoc-members:
 
+
+Mirror-equivariant models
+-------------------------
+
+.. automodule:: rsl_rl.models.se_model
+   :members:

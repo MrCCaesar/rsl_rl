@@ -30,17 +30,13 @@ class OnPolicyRunner:
         self.cfg = train_cfg
         self.device = device
 
-        # Setup multi-GPU training if enabled
         self._configure_multi_gpu()
 
-        # Query observations from the environment for algorithm construction
         obs = self.env.get_observations()
 
-        # Create the algorithm
         alg_class: type[PPO] = resolve_callable(self.cfg["algorithm"]["class_name"])  # type: ignore
         self.alg = alg_class.construct_algorithm(obs, self.env, self.cfg, self.device)
 
-        # Create the logger
         self.logger = Logger(
             log_dir=log_dir,
             cfg=self.cfg,
@@ -57,7 +53,6 @@ class OnPolicyRunner:
 
     def learn(self, num_learning_iterations: int, init_at_random_ep_len: bool = False) -> None:
         """Run the learning loop for the specified number of iterations."""
-        # Randomize initial episode lengths (for exploration)
         if init_at_random_ep_len:
             if isinstance(self.env.max_episode_length, torch.Tensor):
                 self.env.episode_length_buf = (
@@ -69,65 +64,49 @@ class OnPolicyRunner:
                     self.env.episode_length_buf, high=int(self.env.max_episode_length)
                 )
 
-        # Start learning
         obs = self.env.get_observations().to(self.device)
-        self.alg.train_mode()  # switch to train mode (for dropout for example)
+        self.alg.train_mode()
 
-        # Ensure all parameters are in-synced
         if self.is_distributed:
             print(f"Synchronizing parameters for rank {self.gpu_global_rank}...")
             self.alg.broadcast_parameters()
 
-        # Initialize the logging writer
         self.logger.init_logging_writer()
 
-        # Start training
         start_it = 0 if self.current_learning_iteration is None else self.current_learning_iteration + 1
         total_it = start_it + num_learning_iterations
         try:
             for it in range(start_it, total_it):
                 start = time.time()
-                # Rollout
                 with torch.inference_mode():
                     nonfinite: dict[str, torch.Tensor] = {}
                     for _ in range(self.cfg["num_steps_per_env"]):
-                        # Sample actions
                         actions = self.alg.act(obs)
-                        # Step the environment
                         obs, rewards, dones, extras = self.env.step(actions.to(self.env.device))
-                        # Record NaN or Inf values from the environment
                         if self.cfg.get("check_for_nan", True):
                             for source, flag in find_nonfinite(obs, rewards, dones, extras).items():
                                 nonfinite[source] = nonfinite[source] | flag if source in nonfinite else flag
-                        # Move to device
                         obs, rewards, dones = (obs.to(self.device), rewards.to(self.device), dones.to(self.device))
-                        # Process the step
                         step_dict = self.alg.process_env_step(obs, rewards, dones, extras)
-                        # Book keeping
                         self.logger.process_env_step(dones, extras, step_dict)
 
-                    # Raise if the environment returned NaN or Inf values
                     raise_if_nonfinite(nonfinite)
 
                     stop = time.time()
                     collect_time = stop - start
                     start = stop
 
-                    # Compute returns
                     self.alg.compute_returns(obs)
 
-                # Update policy
                 loss_dict, stats_dict = self.alg.update()
 
                 stop = time.time()
                 learn_time = stop - start
                 self.current_learning_iteration = it
 
-                # Call external functions if registered
                 for callback in self.iteration_callbacks:
                     callback(self, it, loss_dict, stats_dict)
 
-                # Log information
                 self.logger.log(
                     it=it,
                     start_it=start_it,
@@ -138,24 +117,19 @@ class OnPolicyRunner:
                     stats_dict=stats_dict,
                 )
 
-                # Save model
                 if self.logger.writer is not None and it % self.cfg["save_interval"] == 0:
                     self.save(os.path.join(self.logger.log_dir, f"model_{it}.pt"))  # type: ignore
 
-            # Save the final model after training
             if self.logger.writer is not None and self.current_learning_iteration is not None:
                 self.save(os.path.join(self.logger.log_dir, f"model_{self.current_learning_iteration}.pt"))  # type: ignore
 
         except BaseException:
-            # Close the run as aborted, e.g., due to a KeyboardInterrupt or an exception
             self.logger.abort_logging_writer()
             raise
         finally:
-            # Release captured CUDA graphs
             if self.is_distributed and getattr(self.alg, "release_cuda_graphs", None) is not None:
                 self.alg.release_cuda_graphs()  # type: ignore
 
-        # Close the run as finished
         self.logger.stop_logging_writer()
 
     def save(self, path: str, infos: dict | None = None) -> None:
@@ -164,7 +138,6 @@ class OnPolicyRunner:
         saved_dict["iter"] = self.current_learning_iteration
         saved_dict["infos"] = infos
         torch.save(saved_dict, path)
-        # Upload model to external logging services
         self.logger.save_model(path, self.current_learning_iteration)  # type: ignore
 
     def load(
@@ -187,7 +160,7 @@ class OnPolicyRunner:
 
     def get_inference_policy(self, device: str | None = None) -> MLPModel:
         """Return the policy on the requested device for inference."""
-        self.alg.eval_mode()  # Switch to evaluation mode (e.g. for dropout)
+        self.alg.eval_mode()
         return self.alg.get_policy().to(device)  # type: ignore
 
     def export_policy_to_jit(self, path: str, filename: str = "policy.pt") -> None:
@@ -200,7 +173,6 @@ class OnPolicyRunner:
             os.makedirs(path, exist_ok=True)
         save_path = os.path.join(path, filename)
 
-        # Trace and save the model
         traced_model = torch.jit.script(jit_model)
         traced_model.save(save_path)
 
@@ -214,7 +186,6 @@ class OnPolicyRunner:
             os.makedirs(path, exist_ok=True)
         save_path = os.path.join(path, filename)
 
-        # Trace and save the model
         torch.onnx.export(
             onnx_model,
             onnx_model.get_dummy_inputs(),  # type: ignore
@@ -232,34 +203,28 @@ class OnPolicyRunner:
 
     def _configure_multi_gpu(self) -> None:
         """Configure multi-gpu training."""
-        # Check if distributed training is enabled
         self.gpu_world_size = int(os.getenv("WORLD_SIZE", "1"))
         self.is_distributed = self.gpu_world_size > 1
 
-        # If not distributed training, set local and global rank to 0 and return
         if not self.is_distributed:
             self.gpu_local_rank = 0
             self.gpu_global_rank = 0
             self.cfg["multi_gpu"] = None
             return
 
-        # Get rank and world size
         self.gpu_local_rank = int(os.getenv("LOCAL_RANK", "0"))
         self.gpu_global_rank = int(os.getenv("RANK", "0"))
 
-        # Make a configuration dictionary
         self.cfg["multi_gpu"] = {
-            "global_rank": self.gpu_global_rank,  # Rank of the main process
-            "local_rank": self.gpu_local_rank,  # Rank of the current process
-            "world_size": self.gpu_world_size,  # Total number of processes
+            "global_rank": self.gpu_global_rank,
+            "local_rank": self.gpu_local_rank,
+            "world_size": self.gpu_world_size,
         }
 
-        # Check if user has device specified for local rank
         if self.device != f"cuda:{self.gpu_local_rank}":
             raise ValueError(
                 f"Device '{self.device}' does not match expected device for local rank '{self.gpu_local_rank}'."
             )
-        # Validate multi-GPU configuration
         if self.gpu_local_rank >= self.gpu_world_size:
             raise ValueError(
                 f"Local rank '{self.gpu_local_rank}' is greater than or equal to world size '{self.gpu_world_size}'."
@@ -269,7 +234,5 @@ class OnPolicyRunner:
                 f"Global rank '{self.gpu_global_rank}' is greater than or equal to world size '{self.gpu_world_size}'."
             )
 
-        # Initialize torch distributed
         torch.distributed.init_process_group(backend="nccl", rank=self.gpu_global_rank, world_size=self.gpu_world_size)
-        # Set device to the local rank
         torch.cuda.set_device(self.gpu_local_rank)

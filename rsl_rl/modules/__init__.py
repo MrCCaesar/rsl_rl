@@ -13,14 +13,22 @@ from .distribution import (
     HeteroscedasticGaussianDistribution,
     SquashedGaussianDistribution,
 )
+from .mirror import MirrorSpec
 from .mlp import MLP, ResidualMLP
-from .normalization import EmpiricalDiscountedVariationNormalization, EmpiricalNormalization
+from .normalization import EmpiricalDiscountedVariationNormalization, EmpiricalNormalization, SEEmpiricalNormalization
 from .rnn import RNN, HiddenState
+from .se_cnn import SECNN
+from .se_distribution import SEGaussianDistribution, SESquashedGaussianDistribution
+from .se_gru import SEGRU
+from .se_mlp import SEMLP, ResidualSEMLP, SEBatchNorm1d, SELinear, SERMSNorm
 
 __all__ = [
     "CNN",
     "MLP",
     "RNN",
+    "SECNN",
+    "SEGRU",
+    "SEMLP",
     "BetaDistribution",
     "Distribution",
     "EmpiricalDiscountedVariationNormalization",
@@ -28,6 +36,14 @@ __all__ = [
     "GaussianDistribution",
     "HeteroscedasticGaussianDistribution",
     "HiddenState",
+    "MirrorSpec",
     "ResidualMLP",
+    "ResidualSEMLP",
+    "SEBatchNorm1d",
+    "SEEmpiricalNormalization",
+    "SEGaussianDistribution",
+    "SELinear",
+    "SERMSNorm",
+    "SESquashedGaussianDistribution",
     "SquashedGaussianDistribution",
 ]

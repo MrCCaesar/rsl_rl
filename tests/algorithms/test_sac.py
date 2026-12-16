@@ -485,3 +485,58 @@ def test_recurrent_models_are_rejected(role: str) -> None:
     message = "does not yet support recurrent models" if role == "actor" else "requires QMLPModel or QCNNModel critics"
     with pytest.raises(ValueError, match=message):
         SAC.construct_algorithm(env.get_observations(), env, cfg, "cpu")
+
+
+@pytest.mark.parametrize(("visual", "residual"), [(False, False), (True, False), (False, True)])
+def test_se_sac_training(visual: bool, residual: bool) -> None:
+    """Check joint action-value invariance and squashed densities after an update."""
+    from rsl_rl.modules import MirrorSpec
+
+    cfg = _make_train_cfg()
+    cfg["algorithm"].update(critic_loss_type="categorical" if visual or residual else "mse", num_updates=4)
+    act = MirrorSpec.signed_permutation([1, 0, 2, 3], [-1, -1, -1, 1])
+    spec = {
+        "observations": {"policy": MirrorSpec.paired(8).to_dict(), "image": {"flip": "horizontal"}},
+        "actions": act.to_dict(),
+    }
+    for role in ("actor", "critic"):
+        cfg[role].update(
+            class_name=("Q" if role == "critic" else "") + ("SECNNModel" if visual else "SEMLPModel"),
+            equivariance_cfg=spec,
+        )
+        if residual:
+            cfg[role].update(network_cfg={"class_name": "ResidualSEMLP", "hidden_dim": 16}, obs_normalization=False)
+        if visual:
+            cfg["obs_groups"][role] = ["policy", "image"]
+            cfg[role]["cnn_cfg"] = {"output_channels": [4], "kernel_size": 4, "stride": 2}
+    cfg["actor"]["distribution_cfg"]["init_std"] = 0.4
+    env = DummyEnv(include_image=visual)
+    runner = OffPolicyRunner(env, cfg, device="cpu")
+    alg = runner.alg
+    obs = env.get_observations()
+    alg.actor(obs, stochastic_output=True)
+    torch.testing.assert_close(alg.actor.output_std, torch.full((4, 4), 0.4))
+    models = [alg.actor, *alg.critics]
+    old = [next(m.parameters()).detach().clone() for m in models]
+    runner.learn(1)
+    for model, initial in zip(models, old):
+        assert not torch.equal(next(model.parameters()), initial)
+    alg.eval_mode()
+    reflected = obs.clone()
+    reflected["policy"] = MirrorSpec.paired(8).apply(obs["policy"])
+    if visual:
+        reflected["image"] = obs["image"].flip(-1)
+    dist = alg.actor.distribution
+    noise = torch.randn(4, 4)
+    alg.actor(obs, stochastic_output=True)
+    a = dist.sample(noise)
+    logp = dist.log_prob(a)
+    alg.actor(reflected, stochastic_output=True)
+    b = dist.sample(act.apply(noise))
+    torch.testing.assert_close(b, act.apply(a), atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(dist.log_prob(b), logp, atol=1e-5, rtol=1e-5)
+    for q in alg.critics:
+        torch.testing.assert_close(q(obs, a), q(reflected, act.apply(a)), atol=1e-5, rtol=1e-5)
+    if residual:
+        scripted = torch.jit.script(alg.actor.as_jit().eval())
+        torch.testing.assert_close(scripted(obs["policy"]), alg.actor(obs), atol=1e-5, rtol=1e-5)

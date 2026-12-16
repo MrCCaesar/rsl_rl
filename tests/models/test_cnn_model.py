@@ -281,3 +281,38 @@ def test_action_conditioned_cnn(output_dim: int) -> None:
         model.as_jit()
     with pytest.raises(NotImplementedError, match="ONNX"):
         model.as_onnx()
+
+
+def test_se_cnn_grid() -> None:
+    """Reject offset grids and preserve reflection through two convolutions and pooling."""
+    from rsl_rl.modules import SECNN
+
+    with pytest.raises(ValueError, match="misaligned"):
+        SECNN((6, 6), 1, [4], 3, stride=2)
+    with pytest.raises(ValueError, match="misaligned"):
+        SECNN((6, 6), 1, [4], 3, max_pool=True)
+    with pytest.raises(ValueError, match="input width"):
+        SECNN((6, 6), 1, [4], 2, stride=2)(torch.randn(1, 1, 6, 7))
+    model = SECNN((11, 11), 1, [4, 6], 3, max_pool=[True, False], global_pool="avg").double()
+    x = torch.randn(3, 1, 11, 11, dtype=torch.float64)
+    torch.testing.assert_close(model(x.flip(-1)), model.output_spec.apply(model(x)), atol=1e-10, rtol=1e-10)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph replay requires CUDA")
+def test_se_cuda_conv_replay() -> None:
+    """Compare replay with direct convolution after a parameter update."""
+    from rsl_rl.modules import SECNN
+
+    model = SECNN((16, 16), 1, [4, 8], [4, 3], 2).cuda()
+    x = torch.randn(3, 1, 16, 16, device="cuda")
+    for _ in range(5):
+        with torch.no_grad():
+            model(x)
+        model(x).sum().backward()
+    parameters = tuple(model.parameters())
+    with torch.no_grad():
+        parameters[0].add_(0.1)
+        torch.testing.assert_close(model(x), model._eager(x), atol=1e-5, rtol=1e-5)
+    actual = torch.autograd.grad(model(x).square().mean(), parameters)
+    expected = torch.autograd.grad(model._eager(x).square().mean(), parameters)
+    torch.testing.assert_close(actual, expected)

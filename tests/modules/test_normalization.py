@@ -140,7 +140,6 @@ class TestEmpiricalDiscountedVariationNormalization:
         reward = torch.tensor([1.0])
         outputs = [norm(reward).item() for _ in range(200)]
 
-        # After convergence, the output should be approximately constant
         last_10 = outputs[-10:]
         assert max(last_10) - min(last_10) < 0.1, "Normalization should stabilize for constant rewards"
 
@@ -167,7 +166,6 @@ class TestEmpiricalDiscountedVariationNormalization:
         """Scaling the returned raw reward in place should not modify the discounted average."""
         norm = EmpiricalDiscountedVariationNormalization(shape=[], gamma=0.5)
         norm.train()
-        # Identical rewards give zero std, so the first call returns the raw reward
         result = norm(torch.tensor([2.0, 2.0]))
         result.mul_(3.0)
         assert torch.equal(norm.disc_avg.avg, torch.tensor([2.0, 2.0]))
@@ -179,3 +177,60 @@ def test_normalizer_standard_deviation_buffer_identity() -> None:
     original = normalizer._std
     normalizer.update(torch.randn(8, 3))
     assert normalizer._std is original
+
+
+def test_se_normalization_matches_mirror_pairs() -> None:
+    """Compare streaming moments against explicit mirror augmentation."""
+    from rsl_rl.modules import MirrorSpec, SEEmpiricalNormalization
+
+    spec = MirrorSpec.signed_permutation([1, 0, 2, 3], [-1, -1, -1, 1])
+    norm = SEEmpiricalNormalization(spec)
+    reference = EmpiricalNormalization(4)
+    for size in (5, 9, 3):
+        x = torch.randn(size, 4) + torch.arange(4)
+        norm.update(x)
+        reference.update(torch.cat([x, spec.apply(x)]))
+        for actual, expected in (
+            (norm.mean, reference.mean),
+            (norm.std, reference.std),
+            (norm(x), reference(x)),
+            (norm(spec.apply(x)), spec.apply(norm(x))),
+        ):
+            torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
+
+
+def test_frozen_se_batch_norm_stats() -> None:
+    """Reuse frozen statistics unless the input needs a gradient."""
+    from rsl_rl.modules import MirrorSpec, SEBatchNorm1d
+
+    bn = SEBatchNorm1d(MirrorSpec.paired(4)).eval().requires_grad_(False)
+    x = torch.randn(3, 4)
+    mean, var = bn._stats(x)
+    assert mean is bn.running_mean and var is bn.running_var
+    loss = bn(x.requires_grad_()).sum()
+    bn.train()(x.detach())
+    (grad,) = torch.autograd.grad(loss, x)
+    torch.testing.assert_close(grad, torch.full_like(x, (1 + bn.eps) ** -0.5))
+
+
+def test_residual_se_normalization() -> None:
+    """Match an explicitly doubled batch and preserve symmetry after optimization."""
+    from rsl_rl.modules import MirrorSpec, SEBatchNorm1d, SERMSNorm
+
+    spec = MirrorSpec.signed_permutation([1, 0, 2, 3], [-1, -1, -1, 1])
+    bn = SEBatchNorm1d(spec).double()
+    ref = torch.nn.BatchNorm1d(4, momentum=0.01).double()
+    rms = SERMSNorm(4).double()
+    hidden = MirrorSpec.paired(4)
+    x = torch.randn(11, 4, dtype=torch.float64) + torch.arange(4)
+    expected = ref(torch.cat([x, spec.apply(x)]))[: len(x)]
+    torch.testing.assert_close(bn(x), expected)
+    torch.testing.assert_close(bn.running_mean, ref.running_mean)
+    torch.testing.assert_close(bn.running_var, ref.running_var)
+    opt = torch.optim.Adam([*bn.parameters(), *rms.parameters()])
+    (bn(x) + rms(x)).square().mean().backward()
+    opt.step()
+    for training in (True, False):
+        bn.train(training)
+        torch.testing.assert_close(bn(spec.apply(x)), spec.apply(bn(x)), atol=1e-10, rtol=1e-10)
+        torch.testing.assert_close(rms(hidden.apply(x)), hidden.apply(rms(x)), atol=1e-10, rtol=1e-10)

@@ -65,11 +65,9 @@ class TestHiddenStateReset:
         """reset(dones) should zero the hidden state of done envs, preserving others."""
         model, obs = _make_rnn_model(rnn_type=rnn_type)
 
-        # Run a step to initialize hidden state
         model(obs)
         assert model.get_hidden_state() is not None
 
-        # Save state of env 1 before reset
         if rnn_type == "lstm":
             h_before, _c_before = model.get_hidden_state()
             h1_before = h_before[:, 1, :].clone()
@@ -77,17 +75,14 @@ class TestHiddenStateReset:
             h_before = model.get_hidden_state()
             h1_before = h_before[:, 1, :].clone()
 
-        # Mark env 0 as done, env 1 as not done
         dones = torch.zeros(NUM_ENVS)
         dones[0] = 1.0
         model.reset(dones)
 
         if rnn_type == "lstm":
             h_after, c_after = model.get_hidden_state()
-            # Env 0 should be zeroed
             assert torch.all(h_after[:, 0, :] == 0)
             assert torch.all(c_after[:, 0, :] == 0)
-            # Env 1 should be preserved
             assert torch.allclose(h_after[:, 1, :], h1_before)
         else:
             h_after = model.get_hidden_state()
@@ -154,11 +149,9 @@ class TestSequentialConsistency:
         """Running multiple steps should change the output compared to a fresh model."""
         model, obs = _make_rnn_model(rnn_type=rnn_type)
 
-        # Fresh output
         output_fresh = model(obs).detach().clone()
         model.reset()
 
-        # Run 3 steps to accumulate hidden state
         for _ in range(3):
             model(obs)
         output_with_context = model(obs).detach()
@@ -172,14 +165,11 @@ class TestSequentialConsistency:
         """After reset(), output should match a fresh start."""
         model, obs = _make_rnn_model(rnn_type=rnn_type)
 
-        # Fresh output
         output_fresh = model(obs).detach().clone()
 
-        # Accumulate context
         for _ in range(5):
             model(obs)
 
-        # Reset and check
         model.reset()
         output_after_reset = model(obs).detach()
 
@@ -302,3 +292,65 @@ class TestRNNModelONNXExport:
 
             assert [i.name for i in loaded.graph.input] == onnx_model.input_names
             assert [o.name for o in loaded.graph.output] == onnx_model.output_names
+
+
+@torch.no_grad()
+def test_se_gru_export_state() -> None:
+    """Compare recurrent policy outputs and state across steps and after reset."""
+    from rsl_rl.models import SEGRUModel
+    from rsl_rl.modules import MirrorSpec
+
+    obs = make_obs(1, OBS_DIM)
+    cfg = {"observations": {"policy": MirrorSpec.paired(OBS_DIM)}, "actions": MirrorSpec.paired(NUM_ACTIONS)}
+    model = SEGRUModel(
+        obs, {"actor": ["policy"]}, "actor", NUM_ACTIONS, equivariance_cfg=cfg, rnn_hidden_dim=16, hidden_dims=[8]
+    ).eval()
+    scripted = torch.jit.script(model.as_jit())
+    first = model(obs)
+    torch.testing.assert_close(scripted(obs["policy"]), first)
+    hidden = model.get_hidden_state()
+    next_obs = make_obs(1, OBS_DIM)
+    second = model(next_obs)
+    torch.testing.assert_close(scripted(next_obs["policy"]), second)
+    torch.testing.assert_close(model.as_onnx()(next_obs["policy"], hidden), (second, model.get_hidden_state()))
+    scripted.reset()
+    torch.testing.assert_close(scripted(obs["policy"]), first)
+
+
+def test_se_gru_nonzero_state() -> None:
+    """Compare full reflected sequences and final states with a materialized GRU."""
+    from rsl_rl.modules import SEGRU, MirrorSpec
+
+    spec = MirrorSpec.signed_permutation([1, 0, 2], [-1, -1, -1])
+    hidden = MirrorSpec.paired(6)
+    gru = SEGRU(spec, 6, 2).double()
+    x = torch.randn(5, 4, 3, dtype=torch.float64)
+    h = torch.randn(2, 4, 6, dtype=torch.float64)
+    result = gru(x, h)
+    torch.testing.assert_close(
+        gru(spec.apply(x), hidden.apply(h)), tuple(hidden.apply(y) for y in result), atol=1e-10, rtol=1e-10
+    )
+    torch.testing.assert_close(gru.materialize()(x, h), result, atol=1e-10, rtol=1e-10)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph replay requires CUDA")
+def test_se_cuda_gru_replay() -> None:
+    """Preserve both output derivatives and refresh packed weights after updates."""
+    from rsl_rl.modules import SEGRU, MirrorSpec
+
+    gru = SEGRU(MirrorSpec.paired(4), 8).cuda()
+    x = torch.randn(4, 3, 4, device="cuda")
+    h = torch.randn(1, 3, 8, device="cuda", requires_grad=True)
+    for _ in range(5):
+        with torch.no_grad():
+            gru(x, h)
+        gru(x, h)[0].sum().backward()
+    with torch.no_grad():
+        next(gru.parameters()).add_(0.1)
+        torch.testing.assert_close(gru(x, h), gru._eager(x, h))
+    inputs = (h, *gru.parameters())
+    y, last = gru(x, h)
+    actual = torch.autograd.grad(y.square().mean() + last.sum(), inputs)
+    y, last = gru._eager(x, h)
+    expected = torch.autograd.grad(y.square().mean() + last.sum(), inputs)
+    torch.testing.assert_close(actual, expected)

@@ -26,33 +26,22 @@ class TestSplitAndPad:
 
         data = torch.arange(n_steps * n_envs * feature_dim).float().reshape(n_steps, n_envs, feature_dim)
 
-        # Dones
         dones = torch.zeros(n_steps, n_envs, dtype=torch.bool)
         dones[1, 0] = True
 
         padded_traj, masks = split_and_pad_trajectories(data, dones)
 
-        # Expected Trajectories:
-        # 1. Env 0, part 1: data[0:2, 0] -> Length 2
-        # 2. Env 0, part 2: data[2:5, 0] -> Length 3
-        # 3. Env 1, part 1: data[0:5, 1] -> Length 5
-
-        # Verify Shapes
-        # Max length is 5 (from Env 1). Number of trajs is 3.
         assert padded_traj.shape == (n_steps, 3, feature_dim)
         assert masks.shape == (n_steps, 3)
 
-        # Check Traj 1 (Length 2)
         assert torch.all(masks[0:2, 0])
-        assert not torch.any(masks[2:, 0])  # Padding
+        assert not torch.any(masks[2:, 0])
         assert torch.allclose(padded_traj[0:2, 0], data[0:2, 0])
-        assert torch.all(padded_traj[2:, 0] == 0)  # Zero padded
+        assert torch.all(padded_traj[2:, 0] == 0)
 
-        # Check Traj 2 (Length 3)
         assert torch.all(masks[0:3, 1])
         assert torch.allclose(padded_traj[0:3, 1], data[2:5, 0])
 
-        # Check Traj 3 (Length 5)
         assert torch.all(masks[:, 2])
         assert torch.allclose(padded_traj[:, 2], data[:, 1])
 
@@ -63,9 +52,8 @@ class TestSplitAndPad:
             - Shape: [Time, Envs, C, H, W] -> [5, 2, 3, 4, 4]
         """
         n_steps, n_envs = 5, 2
-        extra_dims = (3, 4, 4)  # C, H, W
+        extra_dims = (3, 4, 4)
 
-        # Create data
         data = torch.randn(n_steps, n_envs, *extra_dims)
 
         dones = torch.zeros(n_steps, n_envs, dtype=torch.bool)
@@ -73,17 +61,11 @@ class TestSplitAndPad:
 
         padded_traj, masks = split_and_pad_trajectories(data, dones)
 
-        # Expected shape: [5, 3, 3, 4, 4]
-        # Max length is 5. Number of trajs is 3.
         assert padded_traj.shape == (n_steps, 3, *extra_dims)
         assert masks.shape == (n_steps, 3)
 
-        # Verify data
-        # Traj 1 (Env 0, Part 1)
         assert torch.allclose(padded_traj[0:2, 0], data[0:2, 0])
-        # Traj 2 (Env 0, Part 2)
         assert torch.allclose(padded_traj[0:3, 1], data[2:5, 0])
-        # Traj 3 (Env 1, Part 1)
         assert torch.allclose(padded_traj[:, 2], data[:, 1])
 
     def test_split_and_pad_tensordict(self) -> None:
@@ -105,7 +87,6 @@ class TestSplitAndPad:
 
         padded_td, _ = split_and_pad_trajectories(td, dones)
 
-        # Expect 3 trajectories: Env0(Len2), Env0(Len3), Env1(Len5)
         expected_trajs = 3
         expected_len = 5
 
@@ -114,7 +95,6 @@ class TestSplitAndPad:
         assert padded_td["obs_0"].shape == (expected_len, expected_trajs, 4)
         assert padded_td["obs_1"].shape == (expected_len, expected_trajs, 2, 2)
 
-        # Check integrity of one specific value
         assert torch.allclose(padded_td["obs_0"][:3, 1], obs_0[2:, 0])
 
 
@@ -127,9 +107,6 @@ class TestUnpad:
         data = torch.randn(n_steps, n_traj, feature_dim)
         masks = torch.ones(n_steps, n_traj, dtype=torch.bool)
 
-        # Logic: transpose(1,0) -> [n_traj, n_steps, feature_dim] -> flatten -> [10, feature_dim]
-        # view(-1, n_steps, feature_dim) -> [2, 5, feature_dim]
-        # transpose(1,0) -> [5, 2, feature_dim]
         output = unpad_trajectories(data, masks)
 
         assert output.shape == data.shape
@@ -165,17 +142,13 @@ class TestUnpad:
         dones = torch.zeros(n_steps, n_envs, dtype=torch.bool)
         dones[1, 0] = True
 
-        # Split and Pad
         padded_traj, masks = split_and_pad_trajectories(data, dones)
         assert padded_traj.shape[0] == 5
 
-        # Unpad
         output = unpad_trajectories(padded_traj, masks)
 
-        # Should reconstruct original shape [5, 1, 2]
         assert output.shape == data.shape
 
-        # Verify data is restored correctly
         assert torch.allclose(output, data)
 
     def test_unpad_tensordict_round_trip(self) -> None:
@@ -189,13 +162,10 @@ class TestUnpad:
         dones = torch.zeros(n_steps, n_envs, dtype=torch.bool)
         dones[1, 0] = True
 
-        # Split and Pad
         padded_td, masks = split_and_pad_trajectories(td, dones)
 
-        # Unpad
         output_td = unpad_trajectories(padded_td, masks)
 
-        # Verify reconstruction
         assert output_td.shape == td.shape
         assert torch.allclose(output_td["obs_0"], obs_0)
         assert torch.allclose(output_td["obs_1"], obs_1)

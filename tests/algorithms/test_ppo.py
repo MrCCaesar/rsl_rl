@@ -167,13 +167,6 @@ class TestGAEComputation:
             storage.add_transition(t)
 
         last_values = torch.full((num_envs, 1), 2.0)
-        # Manually compute GAE (backward pass)
-        # Step 2: delta = r2 + gamma * V_last - V2 = 3.0 + 0.99*2.0 - 1.5 = 3.48
-        #          adv2 = 3.48
-        # Step 1: delta = r1 + gamma * V2 - V1 = 2.0 + 0.99*1.5 - 1.0 = 2.485
-        #          adv1 = 2.485 + gamma*lam*adv2 = 2.485 + 0.99*0.95*3.48 = 2.485 + 3.27294 = 5.75794
-        # Step 0: delta = r0 + gamma * V1 - V0 = 1.0 + 0.99*1.0 - 0.5 = 1.49
-        #          adv0 = 1.49 + gamma*lam*adv1 = 1.49 + 0.99*0.95*5.75794 = 1.49 + 5.41484... = 6.90484...
         expected_adv = [
             1.49 + 0.99 * 0.95 * (2.485 + 0.99 * 0.95 * 3.48),
             2.485 + 0.99 * 0.95 * 3.48,
@@ -181,7 +174,6 @@ class TestGAEComputation:
         ]
         expected_returns = [expected_adv[i] + values[i] for i in range(3)]
 
-        # Call compute_returns with a custom last_values by monkeypatching critic
         original_critic_call = ppo.critic.forward
         ppo.critic.forward = lambda *a, **kw: last_values
         ppo.compute_returns(obs)
@@ -208,7 +200,6 @@ class TestGAEComputation:
             actor, critic, storage, gamma=gamma, lam=lam, schedule="fixed", normalize_advantage_per_mini_batch=True
         )
 
-        # Step 0: done=True, so step 1 is a fresh episode
         for i, (r, v, d) in enumerate([(1.0, 0.5, 1.0), (2.0, 1.0, 0.0)]):
             t = RolloutStorage.Transition()
             t.observations = obs
@@ -225,13 +216,8 @@ class TestGAEComputation:
         ppo.critic.forward = lambda *a, **kw: last_values
         ppo.compute_returns(obs)
 
-        # Step 0: done=True, so next_is_not_terminal = 0
-        # delta0 = r0 - V0 = 1.0 - 0.5 = 0.5 (no bootstrap because done)
-        # Step 1: delta1 = r1 + gamma * V_last - V1 = 2.0 + 0.99*3.0 - 1.0 = 3.97
-        # adv1 = 3.97
-        # adv0 = 0.5 (no bootstrap because done at step 0)
-        expected_return_0 = 0.5 + 0.5  # adv0 + V0
-        expected_return_1 = 3.97 + 1.0  # adv1 + V1
+        expected_return_0 = 0.5 + 0.5
+        expected_return_1 = 3.97 + 1.0
 
         assert torch.allclose(storage.returns[0, 0, 0], torch.tensor(expected_return_0), atol=1e-4)
         assert torch.allclose(storage.returns[1, 0, 0], torch.tensor(expected_return_1), atol=1e-4)
@@ -266,25 +252,22 @@ class TestTimeoutBootstrapping:
         """When time_outs is set, stored reward should include gamma * value * timeout."""
         ppo, obs = _build_ppo()
 
-        # Manually act to populate transition.values
         ppo.act(obs)
         stored_values = ppo.transition.values.clone()
 
         raw_reward = torch.ones(NUM_ENVS)
         dones = torch.ones(NUM_ENVS)
         time_outs = torch.zeros(NUM_ENVS)
-        time_outs[0] = 1.0  # Only env 0 times out
+        time_outs[0] = 1.0
 
         step_dict = ppo.process_env_step(obs, raw_reward, dones, {"time_outs": time_outs})
         assert set(step_dict) == {"Training/mean_reward"}
         torch.testing.assert_close(step_dict["Training/mean_reward"], raw_reward)
 
-        # The stored reward for env 0 should be: 1.0 + gamma * value[0]
         stored_reward_env0 = ppo.storage.rewards[0, 0, 0].item()
         expected = 1.0 + ppo.gamma * stored_values[0, 0].item()
         assert abs(stored_reward_env0 - expected) < 1e-5
 
-        # Env 1 should have raw reward only
         stored_reward_env1 = ppo.storage.rewards[0, 1, 0].item()
         assert abs(stored_reward_env1 - 1.0) < 1e-5
 
@@ -424,9 +407,8 @@ class TestPPOLosses:
         with torch.inference_mode():
             for step in range(num_steps):
                 ppo.act(obs)
-                # observations are never all-zero, so all-zero RND states can only come from padding
                 obs = make_obs(num_envs, obs_dim) + 1.0
-                dones = torch.tensor([step == 1, False])  # env 0 is split into two trajectories
+                dones = torch.tensor([step == 1, False])
                 ppo.process_env_step(obs, torch.zeros(num_envs), dones, {})
             ppo.compute_returns(obs)
 
@@ -575,5 +557,58 @@ class TestSharedCNNEncoders:
             p.grad = torch.ones_like(p)
         ppo.optimizer.step()
         assert ppo.optimizer.state[shared]["step"] == 1
-        # The first Adam step moves each parameter by the learning rate
         torch.testing.assert_close((before - shared.detach()).abs().max().item(), 1e-3, atol=1e-6, rtol=0)
+
+
+@pytest.mark.parametrize("kind", ["mlp", "cnn", "rnn"])
+def test_se_ppo_training(kind: str) -> None:
+    """Train paired policies with scalar invariant values and verify the exported actor."""
+    from rsl_rl.modules import MirrorSpec
+    from rsl_rl.runners import OnPolicyRunner
+    from tests.runners.test_on_policy_runner import DummyEnv, _make_train_cfg
+
+    env = DummyEnv(include_image=kind == "cnn")
+    cfg = _make_train_cfg(kind)
+    action = MirrorSpec.signed_permutation([1, 0, 2, 3], [-1, -1, -1, 1])
+    spec = {
+        "observations": {"policy": MirrorSpec.paired(8).to_dict(), "image": {"flip": "horizontal"}},
+        "actions": action.to_dict(),
+    }
+    for role in ("actor", "critic"):
+        cfg[role].update(
+            class_name={"rnn": "SEGRUModel", "cnn": "SECNNModel", "mlp": "SEMLPModel"}[kind],
+            equivariance_cfg=spec,
+            obs_normalization=True,
+        )
+        if kind == "cnn":
+            cfg[role]["cnn_cfg"]["kernel_size"] = 4
+    cfg["actor"]["distribution_cfg"]["class_name"] = "SEGaussianDistribution"
+    runner = OnPolicyRunner(env, cfg, device="cpu")
+    actor, critic = runner.alg.actor, runner.alg.critic
+    old = [next(m.parameters()).detach().clone() for m in (actor, critic)]
+    runner.learn(1)
+    obs = env.get_observations()
+    mirrored = obs.clone()
+    mirrored["policy"] = MirrorSpec.paired(8).apply(obs["policy"])
+    if kind == "cnn":
+        mirrored["image"] = obs["image"].flip(-1)
+    for model, initial in zip((actor, critic), old):
+        assert not torch.equal(next(model.parameters()), initial)
+        model.reset()
+        model.eval()
+    with torch.no_grad():
+        actor(obs, stochastic_output=True)
+        mean, std = actor.output_distribution_params
+        actor.reset()
+        actor(mirrored, stochastic_output=True)
+        torch.testing.assert_close(actor.output_mean, action.apply(mean), atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(actor.output_std, std[:, list(action.permutation)])
+        value = critic(obs)
+        critic.reset()
+        torch.testing.assert_close(critic(mirrored), value, atol=1e-5, rtol=1e-5)
+        scripted = torch.jit.script(actor.as_jit())
+        args = ([obs["image"][:1]],) if kind == "cnn" else ()
+        torch.testing.assert_close(scripted(obs["policy"][:1], *args), mean[:1], atol=1e-5, rtol=1e-5)
+        if kind == "cnn":
+            with pytest.raises(torch.jit.Error, match="input width"):
+                scripted(obs["policy"][:1], [obs["image"][:1, ..., :-1]])
