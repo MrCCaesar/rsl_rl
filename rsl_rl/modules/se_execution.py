@@ -53,7 +53,7 @@ def _preserve_stats(model: Any) -> Generator[None, None, None]:
     stats = [
         (buf, buf.clone())
         for layer in model.modules()
-        if isinstance(layer, torch.nn.BatchNorm1d) and layer.track_running_stats
+        if isinstance(layer, torch.nn.BatchNorm1d) and layer.training and layer.track_running_stats
         for buf in (layer.running_mean, layer.running_var, layer.num_batches_tracked)
     ]
     try:
@@ -73,10 +73,18 @@ class _Training:
         self.backward = torch.cuda.CUDAGraph()
         aliases = {id(p): p.detach().requires_grad_(p.requires_grad) for p in params}
         aliases.update({id(b): b for b in model.buffers()})
-        fn = copy.deepcopy(model, aliases)._capture_forward
+        self.eval_stats = [
+            (buf, buf.clone())
+            for layer in model.modules()
+            if isinstance(layer, torch.nn.BatchNorm1d) and not layer.training and layer.track_running_stats
+            for buf in (layer.running_mean, layer.running_var)
+        ]
+        aliases.update({id(buf): private for buf, private in self.eval_stats})
+        self.model = copy.deepcopy(model, aliases)
+        fn = self.model._capture_forward
         surface = self.inputs + tuple(aliases[id(p)] for p in params)
         wrt = tuple(x for x in surface if x.requires_grad)
-        with _side_stream(), _preserve_stats(model):
+        with _side_stream(), _preserve_stats(self.model):
             warm = _tuple(fn(*self.inputs))
             self.seeds = tuple(torch.zeros_like(t) for t in warm)
             torch.autograd.grad(warm, wrt, self.seeds)
@@ -87,6 +95,12 @@ class _Training:
             self.outputs = tuple(o.detach() for o in outputs)
             self.derivatives = tuple(next(grads) if x.requires_grad else None for x in surface)
         self.inputs = tuple(x.detach() for x in self.inputs)
+        for captured, original in zip(self.model.modules(), model.modules()):
+            captured._parameters.update(original._parameters)
+
+    def load_stats(self, stats: Tensors) -> None:
+        for (_, private), value in zip(self.eval_stats, stats):
+            private.copy_(value)
 
     def run(self, args: Tensors) -> None:
         for dst, src in zip(self.inputs, args):
@@ -99,10 +113,11 @@ class _Replay(torch.autograd.Function):
     """Return independent tensors and restore activations for out-of-order backward calls."""
 
     @staticmethod
-    def forward(ctx: Any, graph: _Training, model: Any, *args: Tensor) -> Tensors:
+    def forward(ctx: Any, graph: _Training, *args: Tensor) -> Tensors:
         ctx.graph = graph
-        ctx.model = model
-        ctx.save_for_backward(*args)
+        stats = tuple(buf.clone() for buf, _ in graph.eval_stats)
+        ctx.save_for_backward(*stats, *args)
+        graph.load_stats(stats)
         graph.run(args)
         ctx.generation = graph.generation
         return tuple(t.clone() for t in graph.outputs)
@@ -110,23 +125,28 @@ class _Replay(torch.autograd.Function):
     @staticmethod
     def backward(ctx: Any, *grads: Tensor) -> tuple:
         graph = ctx.graph
-        args = ctx.saved_tensors
+        saved = ctx.saved_tensors
+        n_stats = len(graph.eval_stats)
+        args = saved[n_stats:]
+        if ctx.generation != graph.generation:
+            graph.load_stats(saved[:n_stats])
         if torch.is_grad_enabled():
+            graph.generation += 1
             n = len(graph.inputs)
             inputs = tuple(x.clone() for x in args[:n])
-            with _preserve_stats(ctx.model):
-                outputs = ctx.model._eager(*inputs)
+            with _preserve_stats(graph.model):
+                outputs = graph.model._eager(*inputs)
             wrt = [arg for arg in (*inputs, *args[n:]) if arg.requires_grad]
             derivatives = iter(torch.autograd.grad(outputs, wrt, grads, create_graph=True))
-            return (None, None, *(next(derivatives) if arg.requires_grad else None for arg in args))
+            return (None, *(next(derivatives) if arg.requires_grad else None for arg in args))
         if ctx.generation != graph.generation:
-            with _preserve_stats(ctx.model):
+            with _preserve_stats(graph.model):
                 graph.run(args)
         for dst, src in zip(graph.seeds, grads):
             dst.copy_(src)
         graph.backward.replay()
         graph.generation += 1
-        return (None, None, *(d.clone() if d is not None else None for d in graph.derivatives))
+        return (None, *(d.clone() if d is not None else None for d in graph.derivatives))
 
 
 class _Inference:
@@ -184,7 +204,7 @@ class _Execution:
         if training:
             if self.graph is None:
                 self.graph = _Training(model, args, params)
-            out = _Replay.apply(self.graph, model, *args, *params)
+            out = _Replay.apply(self.graph, *args, *params)
             return out[0] if len(out) == 1 else out
         versions = tuple(p._version for p in params)
         if self.graph is None:

@@ -155,13 +155,23 @@ class SEBatchNorm1d(nn.BatchNorm1d):
         offset = (self.bias + self.signs * self.bias.index_select(0, self.indices)) * 0.5
         return scale, offset
 
+    def _stats(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        if (
+            not self.training
+            and torch.is_grad_enabled()
+            and (x.requires_grad or self.weight.requires_grad or self.bias.requires_grad)
+        ):
+            return self.running_mean.clone(), self.running_var.clone()
+        return self.running_mean, self.running_var
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Normalize a matrix of features without duplicating the samples."""
         if x.ndim != 2:
             raise ValueError("SEBatchNorm1d expects a batch of feature vectors.")
         scale, offset = self._affine()
         if not self.training:
-            return nn.functional.batch_norm(x, self.running_mean, self.running_var, scale, offset, False, eps=self.eps)
+            mean, var = self._stats(x)
+            return nn.functional.batch_norm(x, mean, var, scale, offset, False, eps=self.eps)
         values = x.to(self.running_mean.dtype)
         var, mean = torch.var_mean(values, dim=0, correction=0)
         other = mean.index_select(0, self.indices) * self.signs
@@ -306,23 +316,30 @@ if triton is not None:
 
 class _PairNorm(torch.autograd.Function):
     @staticmethod
-    def forward(ctx: Any, x: torch.Tensor, w: torch.Tensor, b: torch.Tensor, norm: SEBatchNorm1d) -> torch.Tensor:
+    def forward(
+        ctx: Any,
+        x: torch.Tensor,
+        w: torch.Tensor,
+        b: torch.Tensor,
+        norm: SEBatchNorm1d,
+        stats: tuple[torch.Tensor, torch.Tensor],
+    ) -> torch.Tensor:
         _, h, n = x.shape
-        ctx.save_for_backward(x, w, b)
-        ctx.stats = (norm.running_mean, norm.running_var)
+        mean, var = (None, None) if norm.training else stats
+        ctx.save_for_backward(x, w, b, mean, var)
         ctx.args = (n, h, norm.momentum, norm.eps, norm.training, triton.next_power_of_2(n))
         if norm.training:
             norm.num_batches_tracked.add_(1)
         y = torch.empty_like(x)
-        _pair_norm[h,](x, w, b, y, *ctx.stats, None, None, None, *ctx.args)
+        _pair_norm[h,](x, w, b, y, *stats, None, None, None, *ctx.args)
         return y
 
     @staticmethod
     def backward(ctx: Any, dy: torch.Tensor) -> tuple:
-        x, w, b = ctx.saved_tensors
+        x, w, b, mean, var = ctx.saved_tensors
         dx, dw, db = torch.empty_like(x), torch.empty_like(w), torch.empty_like(b)
-        _pair_norm[x.size(1),](x, w, b, dx, *ctx.stats, dy.contiguous(), dw, db, *ctx.args)
-        return dx, dw, db, None
+        _pair_norm[x.size(1),](x, w, b, dx, mean, var, dy.contiguous(), dw, db, *ctx.args)
+        return dx, dw, db, None, None
 
 
 class _PairProduct(torch.autograd.Function):
@@ -434,7 +451,7 @@ class ResidualSEMLP(CudaExecution, ResidualMLP):
     def _residual(self, x: torch.Tensor, weights: Iterator[torch.Tensor]) -> torch.Tensor:
         def stage(x: torch.Tensor, norm: SEBatchNorm1d) -> torch.Tensor:
             y = _PairProduct.apply(x, next(weights))
-            return _PairNorm.apply(y, norm.weight, norm.bias, norm)
+            return _PairNorm.apply(y, norm.weight, norm.bias, norm, norm._stats(y))
 
         batch = x.size(0)
         x = _PairTransform.apply(x, True, 1.0).view(2, batch, -1).transpose(1, 2)

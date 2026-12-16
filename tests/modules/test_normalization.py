@@ -199,6 +199,20 @@ def test_se_normalization_matches_mirror_pairs() -> None:
             torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
 
 
+def test_frozen_se_batch_norm_stats() -> None:
+    """Reuse frozen statistics unless the input needs a gradient."""
+    from rsl_rl.modules import MirrorSpec, SEBatchNorm1d
+
+    bn = SEBatchNorm1d(MirrorSpec.paired(4)).eval().requires_grad_(False)
+    x = torch.randn(3, 4)
+    mean, var = bn._stats(x)
+    assert mean is bn.running_mean and var is bn.running_var
+    loss = bn(x.requires_grad_()).sum()
+    bn.train()(x.detach())
+    (grad,) = torch.autograd.grad(loss, x)
+    torch.testing.assert_close(grad, torch.full_like(x, (1 + bn.eps) ** -0.5))
+
+
 def test_residual_se_normalization() -> None:
     """Match an explicitly doubled batch and preserve symmetry after optimization."""
     from rsl_rl.modules import MirrorSpec, SEBatchNorm1d, SERMSNorm

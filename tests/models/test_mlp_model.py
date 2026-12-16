@@ -358,6 +358,39 @@ def test_se_cuda_replay_multiple_forwards() -> None:
         torch.testing.assert_close(model(x[:2]), model._eager(x[:2]))
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph replay requires CUDA")
+def test_residual_se_outer_graph_eval_gradient() -> None:
+    """Keep the eval gradient when the same outer graph updates BatchNorm before backward."""
+    import copy
+
+    from rsl_rl.modules import MirrorSpec, ResidualSEMLP
+    from rsl_rl.utils import CudaGraphCallable
+
+    pytest.importorskip("triton")
+    torch.manual_seed(42)
+    spec = MirrorSpec.paired(4)
+    model = (
+        ResidualSEMLP(4, 4, input_spec=spec, output_spec=spec, hidden_dim=16, num_blocks=1, batch_norm_momentum=0.5)
+        .cuda()
+        .requires_grad_(False)
+    )
+    reference = copy.deepcopy(model).eval()
+
+    def step(x: torch.Tensor) -> dict[str, torch.Tensor]:
+        z = x.detach().requires_grad_(True)
+        loss = model.eval()(z).square().mean()
+        with torch.no_grad():
+            model.train()(5 * x + 10)
+        return {"grad": torch.autograd.grad(loss, z)[0]}
+
+    outer = CudaGraphCallable(step, "cuda", num_warmup=1)
+    for _ in range(3):
+        x = torch.randn(32, 4, device="cuda", requires_grad=True)
+        reference.load_state_dict(model.state_dict())
+        (expected,) = torch.autograd.grad(reference._eager(x).square().mean(), x)
+        torch.testing.assert_close(outer(x.detach())["grad"], expected, atol=1e-5, rtol=1e-5)
+
+
 def test_residual_se_mlp_projection() -> None:
     """Project expanded rows and retain symmetry with signed inputs and outputs."""
     from rsl_rl.modules import MirrorSpec, ResidualSEMLP, SELinear
@@ -402,10 +435,33 @@ def test_residual_se_cuda_replay() -> None:
     loss = model(x).square().mean() + model(x + 1).mean()
     expected = ResidualMLP.forward(reference, x).square().mean() + ResidualMLP.forward(reference, x + 1).mean()
     torch.testing.assert_close(loss, expected)
+    model.eval()
+    pending = model(x).sum()
     grads = torch.autograd.grad(loss, (x, *model.parameters()))
     target = torch.autograd.grad(expected, (x, *reference.parameters()))
     torch.testing.assert_close(grads, target, atol=1e-5, rtol=1e-5)
     torch.testing.assert_close(model.state_dict(), reference.state_dict())
+    reference.eval()
+    expected = ResidualMLP.forward(reference, x).sum()
+    torch.testing.assert_close(torch.autograd.grad(pending, x), torch.autograd.grad(expected, x))
+    loss = sum(model(x).square().mean() for _ in range(4))
+    assert model._training_cache.graph is not None
+    expected = 4 * ResidualMLP.forward(reference, x).square().mean()
+    grads = torch.autograd.grad(loss, (x, *model.parameters()))
+    target = torch.autograd.grad(expected, (x, *reference.parameters()))
+    torch.testing.assert_close(grads, target, atol=1e-5, rtol=1e-5)
+    loss = model(x).sum()
+    with torch.no_grad():
+        model.train()(5 * x + 10)
+    model.eval()
+    torch.testing.assert_close(model(x), model._eager(x), atol=1e-5, rtol=1e-5)
+    model.train()
+    (first,) = torch.autograd.grad(loss, x, retain_graph=True)
+    (grad,) = torch.autograd.grad(loss, x, create_graph=True)
+    (ref_grad,) = torch.autograd.grad(ResidualMLP.forward(reference, x).sum(), x, create_graph=True)
+    torch.testing.assert_close(first, ref_grad)
+    torch.testing.assert_close(grad, ref_grad)
+    torch.testing.assert_close(torch.autograd.grad(grad.sum(), x), torch.autograd.grad(ref_grad.sum(), x))
     model.eval()
     with torch.no_grad():
         for _ in range(4):
@@ -415,4 +471,4 @@ def test_residual_se_cuda_replay() -> None:
         model.train()
         for _ in range(5):
             model(x)
-        assert model.blocks[0].norm1.num_batches_tracked.item() == 11
+        assert model.blocks[0].norm1.num_batches_tracked.item() == 12
