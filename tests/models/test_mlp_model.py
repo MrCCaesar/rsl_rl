@@ -292,25 +292,26 @@ def test_se_mlp_survives_optimizer_step() -> None:
     torch.testing.assert_close(model(spec.apply(x)), spec.apply(model(x)), atol=1e-10, rtol=1e-10)
 
 
-def test_se_group_order_and_privileged_values() -> None:
+@pytest.mark.parametrize("role", ["critic", "value"])
+def test_se_group_order_and_privileged_values(role: str) -> None:
     """Combine differently transformed groups in configured order."""
     from rsl_rl.models import SEMLPModel
     from rsl_rl.modules import MirrorSpec
 
     obs = make_obs(4, 8)
     obs["privileged"] = torch.randn(4, 1)
-    groups = {"critic": ["privileged", "policy"]}
+    groups = {role: ["privileged", "policy"]}
     rules = {"policy": MirrorSpec.paired(8), "privileged": MirrorSpec.signed_permutation([0], [-1])}
-    model = SEMLPModel(obs, groups, "critic", 1, equivariance_cfg={"observations": rules}, hidden_dims=[8])
+    model = SEMLPModel(obs, groups, role, 1, equivariance_cfg={"observations": rules}, hidden_dims=[8])
     mirrored = obs.clone()
     for key, rule in rules.items():
         mirrored[key] = rule.apply(obs[key])
     torch.testing.assert_close(model(obs), model(mirrored), atol=1e-5, rtol=1e-5)
 
 
-@pytest.mark.parametrize("role", ["student", "teacher"])
-def test_se_distillation_actions(role: str) -> None:
-    """Apply the action mirror to deterministic distillation policies."""
+@pytest.mark.parametrize("role", ["student", "teacher", "policy"])
+def test_se_deterministic_actions(role: str) -> None:
+    """Apply the action mirror to deterministic policies."""
     from rsl_rl.models import SEMLPModel
     from rsl_rl.modules import MirrorSpec
 

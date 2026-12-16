@@ -1115,6 +1115,11 @@ actions that exchange and change sign, and a privileged scalar for the critic.
    }
    critic = {**common, "class_name": "SEMLPModel"}
 
+The standard ``critic`` keeps its state value invariant even when it shares the
+actor's reflection rules. For a custom deterministic head such as
+``obs_set="value"``, omit ``actions`` from its ``equivariance_cfg`` to keep the
+output invariant. Including ``actions`` makes the output follow the action mirror.
+
 For a vector ``x``, coordinate ``i`` reflects to
 ``signs[i] * x[permutation[i]]``. Applying the rule twice must recover the
 input. Match the actual coordinate order of each TensorDict key. Each model

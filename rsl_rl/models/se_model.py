@@ -111,7 +111,11 @@ class _SEModel:
             latent = MirrorSpec.concat(latent, _vector(equivariance_cfg.get("actions", {}), action_dim, "actions"))
         elif action_dim is not None:
             raise ValueError("Only Q models accept action_dim.")
-        elif distribution_cfg is not None or obs_set in ("actor", "student", "teacher"):
+        elif (
+            distribution_cfg is not None
+            or obs_set in ("actor", "student", "teacher")
+            or (obs_set != "critic" and "actions" in equivariance_cfg)
+        ):
             output = _vector(equivariance_cfg.get("actions", {}), output_dim, "actions")
             if distribution_cfg is not None:
                 dist, params = resolve_class(distribution_cfg)
