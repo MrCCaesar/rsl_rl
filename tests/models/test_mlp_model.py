@@ -308,6 +308,21 @@ def test_se_group_order_and_privileged_values() -> None:
     torch.testing.assert_close(model(obs), model(mirrored), atol=1e-5, rtol=1e-5)
 
 
+@pytest.mark.parametrize("role", ["student", "teacher"])
+def test_se_distillation_actions(role: str) -> None:
+    """Apply the action mirror to deterministic distillation policies."""
+    from rsl_rl.models import SEMLPModel
+    from rsl_rl.modules import MirrorSpec
+
+    obs = make_obs(4, 8)
+    policy, actions = MirrorSpec.paired(8), MirrorSpec.paired(2)
+    cfg = {"observations": {"policy": policy}, "actions": actions}
+    model = SEMLPModel(obs, {role: ["policy"]}, role, 2, equivariance_cfg=cfg, hidden_dims=[8])
+    mirrored = obs.clone()
+    mirrored["policy"] = policy.apply(obs["policy"])
+    torch.testing.assert_close(model(mirrored), actions.apply(model(obs)))
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph replay requires CUDA")
 def test_se_cuda_replay_multiple_forwards() -> None:
     """Keep outputs, saved activations and returned gradients independent across calls."""
