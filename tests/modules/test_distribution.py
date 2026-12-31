@@ -366,3 +366,20 @@ def test_se_action_bounds_and_scale_initialization() -> None:
     dist.init_mlp_weights(mlp)
     dist.update(mlp(torch.randn(3, 2)))
     torch.testing.assert_close(dist.std, torch.full((3, 2), 0.5))
+
+
+def test_se_signed_scale_head() -> None:
+    """Initializing scales must preserve means even when a signed fixed point has no bias."""
+    from rsl_rl.modules import SEMLP, MirrorSpec, SESquashedGaussianDistribution
+
+    actions = MirrorSpec.signed_permutation([1, 0, 2], [-1, -1, -1])
+    outputs = MirrorSpec.concat(actions, actions.unsigned())
+    mlp = SEMLP(4, (2, 3), input_spec=MirrorSpec.paired(4), output_spec=outputs, hidden_dims=[8])
+    dist = SESquashedGaussianDistribution(3, actions, init_std=0.5)
+    x = torch.randn(4, 4)
+    means = mlp(x)[:, 0].detach()
+    dist.init_mlp_weights(mlp)
+    output = mlp(x)
+    torch.testing.assert_close(output[:, 0], means)
+    dist.update(output)
+    torch.testing.assert_close(dist.std, torch.full_like(means, 0.5))

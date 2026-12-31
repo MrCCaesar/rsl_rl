@@ -265,6 +265,9 @@ def test_mirror_history_and_validation() -> None:
     from rsl_rl.modules import MirrorSpec
 
     frame = MirrorSpec.concat(MirrorSpec.paired(2), MirrorSpec.signed_permutation([0], [-1]))
+    assert not frame.is_paired()
+    assert frame.orbit_slots() == (1, [0, 0, 1])
+    assert frame.unsigned().orbit_slots() == (2, [0, 0, 1])
     history = frame.repeat(2)
     x = torch.arange(6)
     assert history.apply(x).tolist() == [1, 0, -2, 4, 3, -5]
@@ -276,6 +279,26 @@ def test_mirror_history_and_validation() -> None:
         MirrorSpec.signed_permutation([0, 0], [1, 1])
     with pytest.raises(ValueError):
         MirrorSpec.paired(3)
+
+
+def test_se_linear_script() -> None:
+    """Script the shared layer directly without materializing a dense layer."""
+    from rsl_rl.modules import MirrorSpec, SELinear
+
+    layer = SELinear(MirrorSpec.identity(3), MirrorSpec.paired(4))
+    x = torch.randn(5, 3)
+    torch.testing.assert_close(torch.jit.script(layer)(x), layer(x), atol=0, rtol=0)
+
+
+def test_se_linear_scale_head_requires_bias() -> None:
+    """Reject a missing bias before changing any scale weights."""
+    from rsl_rl.modules import MirrorSpec, SELinear
+
+    layer = SELinear(MirrorSpec.paired(6), MirrorSpec.paired(4), bias=False)
+    before = layer.weight.detach().clone()
+    with pytest.raises(ValueError, match="bias"):
+        layer.init_scale_head(2, 0.5)
+    assert torch.equal(layer.weight, before)
 
 
 def test_se_mlp_survives_optimizer_step() -> None:

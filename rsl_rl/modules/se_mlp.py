@@ -12,28 +12,18 @@ import math
 import torch
 import torch.nn as nn
 from collections.abc import Iterator, Sequence
-from typing import Any
 
+from rsl_rl.modules._se_pair_ops import TRITON_AVAILABLE, _PairNorm, _PairProduct, _PairTransform
 from rsl_rl.modules.mirror import MirrorSpec
 from rsl_rl.modules.mlp import ResidualMLP
 from rsl_rl.modules.se_execution import CudaExecution, SequentialExecution
 from rsl_rl.utils import resolve_nn_activation
 
-try:
-    import triton
-    import triton.language as tl
-except ImportError:
-    triton = None
-
-
-def _representatives(spec: MirrorSpec) -> tuple[list[int], list[int]]:
-    unique = [i for i, j in enumerate(spec.permutation) if i < j or (i == j and spec.signs[i] == 1)]
-    slots = {j: i for i, j in enumerate(unique)}
-    return unique, [slots.get(min(i, j), len(unique)) for i, j in enumerate(spec.permutation)]
-
 
 class SELinear(nn.Module):
     """Affine map with adjacent mirror pairs on its input or output axis."""
+
+    __constants__ = ("transpose",)
 
     def __init__(self, input_spec: MirrorSpec, output_spec: MirrorSpec, bias: bool = True) -> None:
         """Store one independent row or column per pair and one bias per orbit."""
@@ -41,24 +31,21 @@ class SELinear(nn.Module):
         n, m = len(input_spec), len(output_spec)
         if not n or not m:
             raise ValueError("SELinear requires non-empty input and output representations.")
-        self.paired_input = n % 2 == 0 and input_spec == MirrorSpec.paired(n)
-        self.transpose = m % 2 != 0 or output_spec != MirrorSpec.paired(m)
+        self.paired_input = input_spec.is_paired()
+        self.transpose = not output_spec.is_paired()
         if self.transpose and not self.paired_input:
             raise ValueError("SELinear requires paired hidden features on at least one side.")
-        other = output_spec if self.transpose else input_spec
+        paired_dim, other = (n, output_spec) if self.transpose else (m, input_spec)
         self.register_buffer("indices", torch.tensor(other.permutation), persistent=False)
-        self.register_buffer("signs", torch.Tensor(other.signs), persistent=False)
-        self.weight = nn.Parameter(torch.empty((n if self.transpose else m) // 2, len(other)))
-        reps, slots = _representatives(output_spec)
-        self.bias = nn.Parameter(torch.empty(len(reps))) if bias else None
-        self.register_buffer("bias_indices", torch.tensor(slots), persistent=False)
-        self.register_buffer(
-            "bias_signs",
-            torch.Tensor([
-                s if i > j else 1 for i, (j, s) in enumerate(zip(output_spec.permutation, output_spec.signs))
-            ]),
-            persistent=False,
-        )
+        self.register_buffer("signs", torch.tensor(other.signs, dtype=torch.get_default_dtype()), persistent=False)
+        self.weight = nn.Parameter(torch.empty(paired_dim // 2, len(other)))
+        bias_dim = m // 2
+        if bias and self.transpose:
+            bias_dim, slots = output_spec.orbit_slots()
+            self.register_buffer("bias_indices", torch.tensor(slots), persistent=False)
+            signs = torch.where(self.indices < torch.arange(m), self.signs, 1.0)
+            self.register_buffer("bias_signs", signs, persistent=False)
+        self.bias = nn.Parameter(torch.empty(bias_dim)) if bias else None
         bound = n**-0.5
         nn.init.uniform_(self.weight, -bound, bound)
         if self.bias is not None:
@@ -71,12 +58,36 @@ class SELinear(nn.Module):
         else:
             reflected = self.weight.index_select(1, self.indices) * self.signs
         weight = torch.stack((self.weight, reflected), dim=1).flatten(0, 1)
+        bias = self.bias
+        if self.transpose:
+            weight = weight.t()
+            if bias is not None:
+                bias = nn.functional.pad(bias, (0, 1)).index_select(0, self.bias_indices) * self.bias_signs
+        elif bias is not None:
+            bias = bias.repeat_interleave(2)
+        return weight, bias
+
+    @torch.no_grad()
+    def init_scale_head(self, action_dim: int, bias: float) -> None:
+        """Initialize the unsigned scale outputs following the signed action means."""
         if self.bias is None:
-            return weight.t() if self.transpose else weight, None
-        if not self.transpose:
-            return weight, self.bias.repeat_interleave(2)
-        bias = nn.functional.pad(self.bias, (0, 1)).index_select(0, self.bias_indices) * self.bias_signs
-        return weight.t(), bias
+            raise ValueError("Scale head initialization requires a bias.")
+        if self.transpose:
+            self.weight[:, action_dim:].zero_()
+            self.bias.index_fill_(0, self.bias_indices[action_dim:], bias)
+        else:
+            self.weight[action_dim // 2 :].zero_()
+            self.bias[action_dim // 2 :].fill_(bias)
+
+    @torch.no_grad()
+    def normalize_rows(self) -> None:
+        """Normalize expanded rows without constructing the full weight matrix."""
+        if self.transpose:
+            squared = self.weight.square().sum(dim=0)
+            norms = (squared + squared.index_select(0, self.indices)).sqrt()
+            self.weight.div_(norms.clamp_min_(1e-8))
+        else:
+            self.weight.copy_(nn.functional.normalize(self.weight, dim=1, eps=1e-8))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Apply the expanded map."""
@@ -221,157 +232,6 @@ class SERMSNorm(nn.RMSNorm):
         return layer
 
 
-if triton is not None:
-
-    @triton.jit
-    def _pair_kernel(
-        x: tl.tensor, y: tl.tensor, n: int, interleaved: tl.constexpr, scale: tl.constexpr, block: tl.constexpr
-    ) -> None:
-        """Convert between adjacent mirror pairs and separate sum and difference matrices."""
-        idx = tl.program_id(0) * block + tl.arange(0, block)
-        mask = idx < n
-        a = tl.load(x + (idx * 2 if interleaved else idx), mask, 0.0)
-        b = tl.load(x + (idx * 2 + 1 if interleaved else idx + n), mask, 0.0)
-        tl.store(y + (idx * 2 if not interleaved else idx), (a + b) * scale, mask)
-        tl.store(y + (idx * 2 + 1 if not interleaved else idx + n), (a - b) * scale, mask)
-
-    @triton.jit
-    def _pair_norm(
-        x: tl.tensor,
-        w: tl.tensor,
-        b: tl.tensor,
-        y: tl.tensor,
-        mean: tl.tensor,
-        var: tl.tensor,
-        grad: tl.tensor,
-        dw: tl.tensor,
-        db: tl.tensor,
-        n: int,
-        h: int,
-        momentum: float,
-        eps: float,
-        training: tl.constexpr,
-        block: tl.constexpr,
-    ) -> None:
-        """Fuse shared batch normalization and ReLU for one mirror pair over the entire batch.
-
-        The two channels before normalization are s+d and s-d. Their pooled mean is mean(s)
-        and their pooled variance is var(s)+mean(d**2). Return the sum and difference of
-        the rectified channels so the next linear map can process each independently.
-        """
-        i = tl.program_id(0)
-        j = tl.arange(0, block)
-        mask = j < n
-        offset = i * n + j
-        s = tl.load(x + offset, mask, 0.0)
-        d = tl.load(x + h * n + offset, mask, 0.0)
-        pair = 2 * i
-        gamma = (tl.load(w + pair) + tl.load(w + pair + 1)) * 0.5
-        beta = (tl.load(b + pair) + tl.load(b + pair + 1)) * 0.5
-        if training:
-            mu = tl.sum(s, 0) / n
-            s = tl.where(mask, s - mu, 0.0)
-            variance = tl.sum(s * s + d * d, 0) / n
-            if grad is None:
-                m = tl.load(mean + pair)
-                v = tl.load(var + pair)
-                m = m + momentum * (mu - m)
-                v = v + momentum * (variance * (2 * n) / (2 * n - 1) - v)
-                tl.store(mean + pair, m)
-                tl.store(mean + pair + 1, m)
-                tl.store(var + pair, v)
-                tl.store(var + pair + 1, v)
-        else:
-            s = s - tl.load(mean + pair)
-            variance = tl.load(var + pair)
-        inv = tl.rsqrt(variance + eps)
-        left = (s + d) * inv * gamma + beta
-        right = (s - d) * inv * gamma + beta
-        if grad is None:
-            left = tl.maximum(left, 0.0)
-            right = tl.maximum(right, 0.0)
-            out_s = left + right
-            out_d = left - right
-        else:
-            gs = tl.load(grad + offset, mask, 0.0)
-            gd = tl.load(grad + h * n + offset, mask, 0.0)
-            gl = tl.where(left > 0, gs + gd, 0.0)
-            gr = tl.where(right > 0, gs - gd, 0.0)
-            gs = gl + gr
-            gd = gl - gr
-            g_beta = tl.sum(gs, 0)
-            g_gamma = tl.sum(gs * s + gd * d, 0) * inv
-            tl.store(dw + pair, 0.5 * g_gamma)
-            tl.store(dw + pair + 1, 0.5 * g_gamma)
-            tl.store(db + pair, 0.5 * g_beta)
-            tl.store(db + pair + 1, 0.5 * g_beta)
-            if training:
-                gs = gs - (g_beta + s * inv * g_gamma) / n
-                gd = gd - d * inv * g_gamma / n
-            out_s = gs * gamma * inv
-            out_d = gd * gamma * inv
-        tl.store(y + offset, out_s, mask)
-        tl.store(y + h * n + offset, out_d, mask)
-
-
-class _PairNorm(torch.autograd.Function):
-    @staticmethod
-    def forward(
-        ctx: Any,
-        x: torch.Tensor,
-        w: torch.Tensor,
-        b: torch.Tensor,
-        norm: SEBatchNorm1d,
-        stats: tuple[torch.Tensor, torch.Tensor],
-    ) -> torch.Tensor:
-        _, h, n = x.shape
-        mean, var = (None, None) if norm.training else stats
-        ctx.save_for_backward(x, w, b, mean, var)
-        ctx.args = (n, h, norm.momentum, norm.eps, norm.training, triton.next_power_of_2(n))
-        if norm.training:
-            norm.num_batches_tracked.add_(1)
-        y = torch.empty_like(x)
-        _pair_norm[h,](x, w, b, y, *stats, None, None, None, *ctx.args)
-        return y
-
-    @staticmethod
-    def backward(ctx: Any, dy: torch.Tensor) -> tuple:
-        x, w, b, mean, var = ctx.saved_tensors
-        dx, dw, db = torch.empty_like(x), torch.empty_like(w), torch.empty_like(b)
-        _pair_norm[x.size(1),](x, w, b, dx, mean, var, dy.contiguous(), dw, db, *ctx.args)
-        return dx, dw, db, None, None
-
-
-class _PairProduct(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx: Any, x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
-        ctx.save_for_backward(x, w)
-        y = x.new_empty((2, w.size(1), x.size(2)))
-        for i in range(2):
-            torch.mm(w[i], x[i], out=y[i])
-        return y
-
-    @staticmethod
-    def backward(ctx: Any, dy: torch.Tensor) -> tuple:
-        x, w = ctx.saved_tensors
-        dw = torch.stack([dy[i].mm(x[i].t()) for i in range(2)])
-        return torch.bmm(w.transpose(1, 2), dy), dw
-
-
-class _PairTransform(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx: Any, x: torch.Tensor, interleaved: bool, scale: float) -> torch.Tensor:
-        ctx.settings = (not interleaved, scale)
-        n = x.numel() // 2
-        y = torch.empty_like(x, memory_format=torch.contiguous_format)
-        _pair_kernel[triton.cdiv(n, 512),](x.contiguous(), y, n, interleaved, scale, 512)
-        return y
-
-    @staticmethod
-    def backward(ctx: Any, grad: torch.Tensor) -> tuple:
-        return _PairTransform.apply(grad, *ctx.settings), None, None
-
-
 class ResidualSEMLP(CudaExecution, ResidualMLP):
     """FlashSAC residual MLP with constrained affine maps and normalization."""
 
@@ -412,7 +272,7 @@ class ResidualSEMLP(CudaExecution, ResidualMLP):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Evaluate the residual network with fixed-shape CUDA replay when available."""
         fallback = (
-            triton is None
+            not TRITON_AVAILABLE
             or not x.is_cuda
             or torch.compiler.is_compiling()
             or torch.is_autocast_enabled()
@@ -493,12 +353,7 @@ class ResidualSEMLP(CudaExecution, ResidualMLP):
         super().normalize_parameters()
         for layer in self.modules():
             if isinstance(layer, SELinear):
-                if layer.transpose:
-                    column_norms_sq = layer.weight.square().sum(dim=0)
-                    row_norms = (column_norms_sq + column_norms_sq.index_select(0, layer.indices)).sqrt()
-                    layer.weight.div_(row_norms.clamp_min_(1e-8))
-                else:
-                    layer.weight.copy_(nn.functional.normalize(layer.weight, dim=1, eps=1e-8))
+                layer.normalize_rows()
 
     def materialize(self) -> ResidualMLP:
         """Keep skip connections when exporting a deterministic actor."""

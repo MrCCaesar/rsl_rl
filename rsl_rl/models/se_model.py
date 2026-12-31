@@ -124,7 +124,7 @@ class _SEModel:
                     dist = SEGaussianDistribution
                 elif dist in (SquashedGaussianDistribution, SESquashedGaussianDistribution):
                     dist = SESquashedGaussianDistribution
-                    output = MirrorSpec.concat(output, MirrorSpec(output.permutation, (1,) * output_dim))
+                    output = MirrorSpec.concat(output, output.unsigned())
                 else:
                     raise ValueError("SE actors require a Gaussian or squashed Gaussian distribution.")
                 distribution_cfg = {"class_name": dist, **params}

@@ -52,6 +52,25 @@ class MirrorSpec:
             raise ValueError(f"Paired features require a positive even width, got {size}.")
         return cls(tuple(i ^ 1 for i in range(size)), (1,) * size)
 
+    def is_paired(self) -> bool:
+        """Return whether the mirror swaps adjacent coordinates without sign changes."""
+        return bool(self.permutation) and all(
+            j == (i ^ 1) and self.signs[i] == 1 for i, j in enumerate(self.permutation)
+        )
+
+    def unsigned(self) -> MirrorSpec:
+        """Keep the permutation and discard sign changes for nonnegative scales."""
+        return MirrorSpec(self.permutation, (1,) * len(self))
+
+    def orbit_slots(self) -> tuple[int, list[int]]:
+        """Return the free parameter count and slot per coordinate, reserving slot count for forced zeros."""
+        slots = {}
+        for i, j in enumerate(self.permutation):
+            if i < j or (i == j and self.signs[i] == 1):
+                slots[i] = len(slots)
+        count = len(slots)
+        return count, [slots.get(min(i, j), count) for i, j in enumerate(self.permutation)]
+
     @classmethod
     def concat(cls, *parts: MirrorSpec) -> MirrorSpec:
         """Combine independent reflections in concatenation order."""

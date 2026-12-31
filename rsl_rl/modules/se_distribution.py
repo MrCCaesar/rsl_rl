@@ -13,7 +13,6 @@ from typing import Any
 
 from rsl_rl.modules.distribution import GaussianDistribution, SquashedGaussianDistribution
 from rsl_rl.modules.mirror import MirrorSpec
-from rsl_rl.modules.se_mlp import _representatives
 
 
 class SEGaussianDistribution(GaussianDistribution):
@@ -23,8 +22,8 @@ class SEGaussianDistribution(GaussianDistribution):
         """Tie mirrored standard deviations without applying the action signs."""
         if len(action_spec) != output_dim:
             raise ValueError("Action mirror width must match the number of actions.")
-        reps, slots = _representatives(MirrorSpec(action_spec.permutation, (1,) * output_dim))
-        super().__init__(len(reps), **kwargs)
+        num_scales, slots = action_spec.unsigned().orbit_slots()
+        super().__init__(num_scales, **kwargs)
         self.output_dim = output_dim
         self.register_buffer("slots", torch.tensor(slots), persistent=False)
 
@@ -60,12 +59,5 @@ class SESquashedGaussianDistribution(SquashedGaussianDistribution):
     @torch.no_grad()
     def init_mlp_weights(self, mlp: nn.Module) -> None:
         """Apply SAC scale-head initialization to the independent parameters."""
-        if self.init_std is None:
-            return
-        layer = mlp.output_layer
-        if layer.transpose:
-            layer.weight[:, self.output_dim :].zero_()
-        else:
-            layer.weight[self.output_dim // 2 :].zero_()
-        first = len(_representatives(self.action_spec)[0])
-        layer.bias[first:].fill_(self._initial_scale_bias(self.init_std))
+        if self.init_std is not None:
+            mlp.output_layer.init_scale_head(self.output_dim, self._initial_scale_bias(self.init_std))
