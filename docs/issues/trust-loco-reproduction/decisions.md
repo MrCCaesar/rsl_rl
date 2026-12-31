@@ -57,3 +57,11 @@
 ## 2026-12-31 · 修订 14
 
 删除独立训练入口。Isaac Lab 按任务注册的 agent 配置加载本地 Runner、算法和网络，复用原生参数、日志、视频与续训。使用 r3la 的 TrustLocoRunner 继承 OnPolicyRunner，通过现有回调注册统计，复用加载逻辑后检查轮次。原生 external_callback 只在解析任务时执行，不能代替逐轮回调。保留完整首回合，使用实际地图种子，采集和评估继续只加载 actor 与辅助网络。多卡涉及辅助网络同步，超出本次保持算法不变的范围。
+
+## 文档归并 · 2026-12-31
+
+两仓共用[统一需求](requirements.md)。各仓保留本仓方案和实验编号，Go2W 性能专项在 r3la 集中记录，单独标注性能 E1–E8，避免和复现实验混淆。其他工作的授权与结果只存入[仓库历史附录](repository-history.md)，不改变复现验收标准。
+
+## Go2W 训练性能
+
+两仓的[性能专项记录](../../../../r3la/docs/issues/trust-loco-reproduction/decisions.md#go2w-训练性能)集中在 r3la。N1 已终止，正式训练流程未接入。

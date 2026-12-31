@@ -38,11 +38,11 @@
 
 对照 [上游 PPO 与蒸馏](https://github.com/ShengqianChen/TrustLoco/blob/4577e8b0b90489a41b6d6d53b88e67a1334ce349/rsl_rl/algorithms/parkour_cts.py#L1422-L1599)、[有序视觉训练](https://github.com/ShengqianChen/TrustLoco/blob/4577e8b0b90489a41b6d6d53b88e67a1334ce349/rsl_rl/algorithms/parkour_cts.py#L929-L1030) 和 [论文式 8](https://arxiv.org/pdf/2612.23745#page=4)。确认历史 L2 和视觉元素均方与论文两项平方 L2 不同。上游估计器在 PPO 小批更新，AE 在采样时更新。迁移提议和影响见[方案](technical-design.md)。
 
-在临时本地 Git 副本保持 HEAD 不变，加入五份文档后执行 `git diff --cached --check`、`pre-commit run --files docs/issues/trustloco/*.md` 和 `pre-commit run --all-files`，均通过。无本次文档的同基线全仓检查也通过。[文档日志](/tmp/trustloco-verify-UxCByR/rsl_rl-docs.log) 和 [全仓日志](/tmp/trustloco-verify-UxCByR/rsl_rl.log) 为临时本机证据。未运行训练或性能实验。
+在临时本地 Git 副本保持 HEAD 不变，加入五份文档后执行 `git diff --cached --check`、`pre-commit run --files docs/issues/trust-loco-reproduction/*.md` 和 `pre-commit run --all-files`，均通过。无本次文档的同基线全仓检查也通过。[文档日志](/tmp/trustloco-verify-UxCByR/rsl_rl-docs.log) 和 [全仓日志](/tmp/trustloco-verify-UxCByR/rsl_rl.log) 为临时本机证据。未运行训练或性能实验。
 
 ## E03 · 2026-12-31 · 观测、估计器与注意力
 
-- 对照 [Go2-W 观测](https://github.com/ShengqianChen/TrustLoco/blob/4577e8b0b90489a41b6d6d53b88e67a1334ce349/legged_gym/envs/go2w/go2w.py#L958-L1022)、[runner](https://github.com/ShengqianChen/TrustLoco/blob/4577e8b0b90489a41b6d6d53b88e67a1334ce349/rsl_rl/runners/on_policy_runner.py#L63-L69) 与 [critic 构造](https://github.com/ShengqianChen/TrustLoco/blob/4577e8b0b90489a41b6d6d53b88e67a1334ce349/rsl_rl/modules/actor_critic.py#L263-L274)，上游 847 维由当前加旧历史构成。上一稿使用含当前帧的 10 帧历史并再次拼接当前帧，时间语义有误。CPU 切片记录见 [r3la E04](../../../../r3la/docs/issues/trustloco/experiments.md)。[估计值替换](https://github.com/ShengqianChen/TrustLoco/blob/4577e8b0b90489a41b6d6d53b88e67a1334ce349/rsl_rl/algorithms/parkour_cts.py#L851-L859) 仅作用于动作输入的副本。
+- 对照 [Go2-W 观测](https://github.com/ShengqianChen/TrustLoco/blob/4577e8b0b90489a41b6d6d53b88e67a1334ce349/legged_gym/envs/go2w/go2w.py#L958-L1022)、[runner](https://github.com/ShengqianChen/TrustLoco/blob/4577e8b0b90489a41b6d6d53b88e67a1334ce349/rsl_rl/runners/on_policy_runner.py#L63-L69) 与 [critic 构造](https://github.com/ShengqianChen/TrustLoco/blob/4577e8b0b90489a41b6d6d53b88e67a1334ce349/rsl_rl/modules/actor_critic.py#L263-L274)，上游 847 维由当前加旧历史构成。上一稿使用含当前帧的 10 帧历史并再次拼接当前帧，时间语义有误。CPU 切片记录见 [r3la E04](../../../../r3la/docs/issues/trust-loco-reproduction/experiments.md)。[估计值替换](https://github.com/ShengqianChen/TrustLoco/blob/4577e8b0b90489a41b6d6d53b88e67a1334ce349/rsl_rl/algorithms/parkour_cts.py#L851-L859) 仅作用于动作输入的副本。
 - 用本机 PyTorch 2.11.0、CPU、seed 0、MultiheadAttention(8, 4, batch_first=True)，输入三个随机单查询和 33 个键值，三行分别屏蔽 0、7、25 个视觉键。逐头权重 [3,4,1,33]，输出 [3,1,8]。拒绝位置权重均为 0，逐头权重和接近 1。全遮挡行四个头的视觉权重总和均为 0，本体权重总和均在 1 的 2e−7 范围内。把被拒键值改为 1000，输出保持一致。该检查只覆盖注意力算子，不代表已验证卷积、GRU、训练梯度或整套策略。
 ## E04 · 2026-12-31 · 修订 2 文档检查
 
@@ -67,24 +67,24 @@ r3la 真实 OVPhysX CPU，四类地形，4 环境、每轮 24 步、seed 0。学
 ## E08 · 2026-12-31 · 修订 3 算法回归与联调
 
 - 本机 Python 3.12，CPU，OMP 与 MKL 各 2 线程，隐藏 CUDA 后执行全套 pytest，[305 项通过、8 项跳过](/tmp/trustloco-v3-sfmoKt/s3-rl.log)。检查 11×55、actor 110、critic 825、TCF 275、旧宽度及窗口拒载、动作概率重放、监督梯度、末步估值、辅助优化器和续训状态。
-- 用 r3la 的四环境 OVPhysX 短课程，seed 0，每轮 24 步，切换点 0/2/3。[CPU TCF](/tmp/trustloco-v3-sfmoKt/train/updates.jsonl)、[CPU MLP](/tmp/trustloco-v3-sfmoKt/mlp/updates.jsonl)、[A5000 TCF](/tmp/trustloco-v3-sfmoKt/cuda/updates.jsonl) 各 4 轮。学生比例依次为 0、0.5、1、1，完整视觉窗口数为 0、1、0、1，沟壑始终全可见。保存的窗口为 `(11,55,"oldest_first","repeat_first")`。[CPU 续训](/tmp/trustloco-v3-sfmoKt/resume/updates.jsonl) 从 model_3.pt 接续 4–7 轮。独立学生采集、全遮挡和 4096 环境试验见 [r3la E09–E10](../../../../r3la/docs/issues/trustloco/experiments.md)。尚未完成正式策略训练。
+- 用 r3la 的四环境 OVPhysX 短课程，seed 0，每轮 24 步，切换点 0/2/3。[CPU TCF](/tmp/trustloco-v3-sfmoKt/train/updates.jsonl)、[CPU MLP](/tmp/trustloco-v3-sfmoKt/mlp/updates.jsonl)、[A5000 TCF](/tmp/trustloco-v3-sfmoKt/cuda/updates.jsonl) 各 4 轮。学生比例依次为 0、0.5、1、1，完整视觉窗口数为 0、1、0、1，沟壑始终全可见。保存的窗口为 `(11,55,"oldest_first","repeat_first")`。[CPU 续训](/tmp/trustloco-v3-sfmoKt/resume/updates.jsonl) 从 model_3.pt 接续 4–7 轮。独立学生采集、全遮挡和 4096 环境试验见 [r3la E09–E10](../../../../r3la/docs/issues/trust-loco-reproduction/experiments.md)。尚未完成正式策略训练。
 
 ## E09 · 2026-12-31 · Newton MJWarp 接口验证
 
-同级工作树的 [r3la E11–E14](../../../../r3la/docs/issues/trustloco/experiments.md) 记录完整设置与限制。保留本仓 PPO 和 55×11、825 维输入，临时调整 r3la 仿真配置。首次全图试验因临时目录同名包影响 MLPModel 查找而失败，修正临时导入路径后，[10×40 Heightfield](/tmp/trust-r4-MuclSG/hf4096b.log) 和 [10×10 Mesh](/tmp/trust-r4-MuclSG/mesh10.log) 分别完成 4096 环境、每轮 24 步、正式调度两轮，损失有限。未验证完整调度、收敛、硬限速或跨后端轨迹一致性。
+同级工作树的 [r3la E11–E14](../../../../r3la/docs/issues/trust-loco-reproduction/experiments.md) 记录完整设置与限制。保留本仓 PPO 和 55×11、825 维输入，临时调整 r3la 仿真配置。首次全图试验因临时目录同名包影响 MLPModel 查找而失败，修正临时导入路径后，[10×40 Heightfield](/tmp/trust-r4-MuclSG/hf4096b.log) 和 [10×10 Mesh](/tmp/trust-r4-MuclSG/mesh10.log) 分别完成 4096 环境、每轮 24 步、正式调度两轮，损失有限。未验证完整调度、收敛、硬限速或跨后端轨迹一致性。
 
 ## E10 · 2026-12-31 · 地形接入检查
 
-[r3la E15–E17](../../../../r3la/docs/issues/trustloco/experiments.md) 验证原生四类、同轮廓直道以及局部粗糙带，各完成 4096 环境、每轮 24 步的两轮 PPO，损失有限。上述训练只覆盖早期，未比较 TCF、AE、VTE 的误判率和通过率。
+[r3la E15–E17](../../../../r3la/docs/issues/trust-loco-reproduction/experiments.md) 验证原生四类、同轮廓直道以及局部粗糙带，各完成 4096 环境、每轮 24 步的两轮 PPO，损失有限。上述训练只覆盖早期，未比较 TCF、AE、VTE 的误判率和通过率。
 
 ## E11 · 2026-12-31 · 全图三档网格与视觉输入
 
-[r3la E18–E21](../../../../r3la/docs/issues/trustloco/experiments.md) 及[截图总览](../../../../r3la/docs/issues/trustloco/evidence/resolution/overview.jpg) 对比 0.075、0.10、0.15 m。三档均完成 10×40 地图、4096 环境、24 步两轮 PPO，损失有限。相对 r3la 当前网格，960 帧平均绝对深度差分别为 6.31、8.15、11.35 mm。该比较固定现有纵向轮廓，未检验官方窄通道、特征分布或信任阈值。未变更算法接口及默认配置。
+[r3la E18–E21](../../../../r3la/docs/issues/trust-loco-reproduction/experiments.md) 及[截图总览](../../../../r3la/docs/issues/trust-loco-reproduction/evidence/resolution/overview.jpg) 对比 0.075、0.10、0.15 m。三档均完成 10×40 地图、4096 环境、24 步两轮 PPO，损失有限。相对 r3la 当前网格，960 帧平均绝对深度差分别为 6.31、8.15、11.35 mm。该比较固定现有纵向轮廓，未检验官方窄通道、特征分布或信任阈值。未变更算法接口及默认配置。
 
 ## E12 · 2026-12-31 · Newton 全图与 PPO 分段计时
 
-[r3la E22–E23](../../../../r3la/docs/issues/trustloco/experiments.md) 和[本机分段日志](/tmp/trust-impl-sZKzzn/full.log) 记录硬件、窗口和采样限制。10×40、4096 环境、每轮 24 步。2 轮常规加 5 轮计时，损失均有限，critic 输入 825 维。计时 5 轮平均采样 3.298 s、学习 2.022 s。三轮有完整 8 帧时序窗口，两轮没有。视觉自编码器与融合蒸馏合计约占学习阶段 80%。标准 PPO 主更新平均 295 ms。未改变算法、损失或梯度计算。
-[本仓测试](/tmp/trust-impl-sZKzzn/rltest.log) 312 项通过、1 项跳过。双后端全图、续训、采集和评估结果见 [r3la E24](../../../../r3la/docs/issues/trustloco/experiments.md)。
+[r3la E22–E23](../../../../r3la/docs/issues/trust-loco-reproduction/experiments.md) 和[本机分段日志](/tmp/trust-impl-sZKzzn/full.log) 记录硬件、窗口和采样限制。10×40、4096 环境、每轮 24 步。2 轮常规加 5 轮计时，损失均有限，critic 输入 825 维。计时 5 轮平均采样 3.298 s、学习 2.022 s。三轮有完整 8 帧时序窗口，两轮没有。视觉自编码器与融合蒸馏合计约占学习阶段 80%。标准 PPO 主更新平均 295 ms。未改变算法、损失或梯度计算。
+[本仓测试](/tmp/trust-impl-sZKzzn/rltest.log) 312 项通过、1 项跳过。双后端全图、续训、采集和评估结果见 [r3la E24](../../../../r3la/docs/issues/trust-loco-reproduction/experiments.md)。
 
 ## E13 · 2026-12-31 · 主目录切换与短训练
 
@@ -102,12 +102,22 @@ Newton MJWarp 在 RTX A5000 上完成 4 环境 × 24 步 × 4 轮，退出码 0�
 
 ## E14 · 2026-12-31 · r3la 地形和可视化接入
 
-参见 [r3la E26–E27](../../../../r3la/docs/issues/trustloco/experiments.md)。11 组地图的顶点、面、原点和课程元数据共 88 份数组全部匹配。使用本地 rsl_rl 6.1.0，开启 Viser 和默认无可视化的四轮短训练均产生检查点，损失有限。回放加载短训检查点并输出楼梯超时记录。未修改算法实现或重新开展论文规模评测。
+参见 [r3la E26–E27](../../../../r3la/docs/issues/trust-loco-reproduction/experiments.md)。11 组地图的顶点、面、原点和课程元数据共 88 份数组全部匹配。使用本地 rsl_rl 6.1.0，开启 Viser 和默认无可视化的四轮短训练均产生检查点，损失有限。回放加载短训检查点并输出楼梯超时记录。未修改算法实现或重新开展论文规模评测。
 
 默认 4096 环境和每轮 24 步，开启 Viser 后完成两轮 PPO，13 个损失值均有限，生成 `model_1.pt`。两轮属于启动验证。
 
 ## E15 · 2026-12-31 · 原生入口和续训协议
 
-详见 [r3la E28](../../../../r3la/docs/issues/trustloco/experiments.md)。原生 CLI 选择 TrustLocoPPO，短调度从 0–3 续到 4–5，策略优化器步数从 80 增至 120，保存状态 completed=6。修订 13 的检查点配合关闭优化器恢复选项从第 4 轮继续，追加两轮时步数为 40。MLP 消融、原生视频及 OVPhysX 均跑通。rsl_rl 的 TrustLocoPPO、TrustFusion 和 VisualTrust 共 13 项测试通过。未修改 rsl_rl 业务代码。
+详见 [r3la E28](../../../../r3la/docs/issues/trust-loco-reproduction/experiments.md)。原生 CLI 选择 TrustLocoPPO，短调度从 0–3 续到 4–5，策略优化器步数从 80 增至 120，保存状态 completed=6。修订 13 的检查点配合关闭优化器恢复选项从第 4 轮继续，追加两轮时步数为 40。MLP 消融、原生视频及 OVPhysX 均跑通。rsl_rl 的 TrustLocoPPO、TrustFusion 和 VisualTrust 共 13 项测试通过。未修改 rsl_rl 业务代码。
 
-默认课程的 4096 环境、24 步、两轮验证完成，13 项损失有限。保存的迭代为 1，已完成轮数为 2，课程仍为 3000/5000/7000。见 [r3la E29](../../../../r3la/docs/issues/trustloco/experiments.md)。
+默认课程的 4096 环境、24 步、两轮验证完成，13 项损失有限。保存的迭代为 1，已完成轮数为 2，课程仍为 3000/5000/7000。见 [r3la E29](../../../../r3la/docs/issues/trust-loco-reproduction/experiments.md)。
+
+## Go2W 训练性能
+
+两仓的[性能专项记录](../../../../r3la/docs/issues/trust-loco-reproduction/experiments.md#go2w-训练性能)集中在 r3la。N1 已终止，正式训练流程未接入。
+
+## 文档归并核验
+
+2026-12-31 · 对照两仓合并前的文件快照，核对 13 个目录的 41 份 Markdown 正文、修订历史和 8 个附件。两仓统一需求相同。性能专项沿用原编号并加章节前缀。相对链接按两个仓库同级检出核验，CUDA 分析引用按本地 dev 提交 `7729fec` 核对。历史实验的 `/tmp` 链接仅指向原主机上的临时材料。
+
+两仓在隔离副本中以原 HEAD 为基准，使用同一份工作区源码分别检查归并前后的文档。文档专项及差异检查通过。全量 `pre-commit run --all-files` 中 rsl_rl 通过，r3la 仍有 Ruff 检查、Ruff 格式、YAML、文件结尾、拼写五类既有失败，未应用自动修改。原始检查日志保存在本机 `/tmp/merge-trust-docs.T7RCavYO/` 下各仓库的 `baseline-full.log` 与 `final-full.log`。

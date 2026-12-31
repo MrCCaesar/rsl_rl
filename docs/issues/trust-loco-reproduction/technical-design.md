@@ -1,6 +1,6 @@
 # TrustLoco 在 rsl_rl 6.1 的算法设计
 
-2026-12-31 · 修订 7 · 原生训练入口 · [需求修订 14](requirements.md) · [基线接口核对](experiments.md) · [r3la 整体方案](../../../../r3la/docs/issues/trustloco/technical-design.md)
+2026-12-31 · 修订 7 · 原生训练入口 · [方案所据修订 14](requirements.md#变更记录) · [当前需求](requirements.md) · [基线接口核对](experiments.md) · [r3la 整体方案](../../../../r3la/docs/issues/trust-loco-reproduction/technical-design.md)
 
 **复用 OnPolicyRunner 和 PPO 的采样、GAE、裁剪更新。** 沿用 TrustLocoPPO 子类和专用 actor。把学生视觉时序训练与 PPO 的随机小批分开。训练早期学生虽然不控制机器人，仍然要在每个环境积累 GRU 状态和蒸馏样本。部署时只运行学生、共享动作头和已标定的 VTE。
 
@@ -8,13 +8,13 @@
 
 修订 7 直接使用 `isaaclab train`。由 r3la 的 [TrustLocoRunner](../../../../r3la/src/r3la/tasks/trustloco/runner.py) 继承 OnPolicyRunner 的训练和保存流程，补充本地包校验、逐轮统计与续训计数检查。原生入口控制设备、日志目录及模型加载，PPO、辅助网络与窗口协议不变。
 
-修订 6 将四类地形的配置和生成留在 r3la 的 `terrains/`。地形类别仍按平地、高台、沟壑、楼梯映射至 0–3。Viser 仅显示场景，未接入视觉分支。训练、采集和回放的启动方式见 [r3la 运行指南](../../../../r3la/docs/issues/trustloco/runbook.md)。
+修订 6 将四类地形的配置和生成留在 r3la 的 `terrains/`。地形类别仍按平地、高台、沟壑、楼梯映射至 0–3。Viser 仅显示场景，未接入视觉分支。训练、采集和回放的启动方式见 [r3la 运行指南](../../../../r3la/docs/issues/trust-loco-reproduction/runbook.md)。
 
 修订 5 对齐 Newton MJWarp 默认后端和 0.075 m 表面单网格。保留 OVPhysX 对照，算法代码和输入输出协议不变。
 
 ## 1. 网络和数据约定
 
-N 为环境数，控制步 t 每 20 ms 一次，视觉时刻 j 每 100 ms 一次。输入键由 [环境方案](../../../../r3la/docs/issues/trustloco/technical-design.md) 定义。设 $o_t$ 为 55 维本体，$h_t$ 为此前十帧，$s_t$ 为 176 维扫描，$u_t$ 为 41 维环境参数，$v_t$ 为已缩放的真实线速度。主实验按上游代码取当前帧之前的十帧作为 $h_t$。下表以输入到输出顺序列维度，隐藏层默认 ELU。
+N 为环境数，控制步 t 每 20 ms 一次，视觉时刻 j 每 100 ms 一次。输入键由 [环境方案](../../../../r3la/docs/issues/trust-loco-reproduction/technical-design.md) 定义。设 $o_t$ 为 55 维本体，$h_t$ 为此前十帧，$s_t$ 为 176 维扫描，$u_t$ 为 41 维环境参数，$v_t$ 为已缩放的真实线速度。主实验按上游代码取当前帧之前的十帧作为 $h_t$。下表以输入到输出顺序列维度，隐藏层默认 ELU。
 
 | 子网 | 结构 | 输出和用途 |
 |---|---|---|
@@ -261,7 +261,7 @@ $$
 
 ### 7.1 双后端验证
 
-迁移范围见 [r3la §2.5–2.7 与 §4.1](../../../../r3la/docs/issues/trustloco/technical-design.md)。默认后端为 Newton MJWarp，OVPhysX 保留作基线。执行器、接触、材料和碰撞表示由环境管理。算法端不引入按后端切换的分支，不改变网络、损失、调度或检查点格式。
+迁移范围见 [r3la §2.5–2.7 与 §4.1](../../../../r3la/docs/issues/trust-loco-reproduction/technical-design.md)。默认后端为 Newton MJWarp，OVPhysX 保留作基线。执行器、接触、材料和碰撞表示由环境管理。算法端不引入按后端切换的分支，不改变网络、损失、调度或检查点格式。
 
 - **动作和概率。** 保留策略采样的 16 维原动作、旧 log-prob 与上一动作语义。环境内的目标限幅、延迟和速度相关力矩包络不回写 PPO 动作。固定同一 TensorDict、隐状态、随机种子、掩码及参数，检查两个入口的当前帧、历史、角色选择、价值输入和更新前概率比。真实物理轨迹可不同。
 - **速度与监督。** 电机速度单位为 rad/s，速度估计器监督仍是基座坐标系三轴线速度。不得用关节限速代替基座标签。priv 中摩擦按机器人统一标签，增益按腿轮动作顺序，四足接触仍由物理历史计算。保持 55×11、Hist 550、TCF 275、actor 110、critic 825。
