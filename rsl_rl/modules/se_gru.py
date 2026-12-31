@@ -48,12 +48,14 @@ class SEGRU(CudaExecution, nn.Module):
         return self._execute(x) if h is None else self._execute(x, h)
 
     def _eager(self, x: torch.Tensor, h: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
-        shape = (self.num_layers, x.size(1), self.hidden_size)
         if h is None:
-            h = x.new_zeros(shape)
-        return torch._VF.gru(
-            x, h.contiguous(), self._weights(), True, self.num_layers, 0.0, self.training, False, False
-        )
+            h = x.new_zeros(self.num_layers, x.size(1), self.hidden_size)
+        return self._run_gru(x, h, self._weights(), self.training)
+
+    def _run_gru(
+        self, x: torch.Tensor, h: torch.Tensor, weights: list[torch.Tensor], training: bool
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return torch._VF.gru(x, h.contiguous(), weights, True, self.num_layers, 0.0, training, False, False)
 
     @torch.no_grad()
     def materialize(self) -> nn.GRU:
@@ -95,4 +97,4 @@ class SEGRU(CudaExecution, nn.Module):
                 zero = x.new_zeros(self.num_layers, x.size(1), self.hidden_size)
                 self._dense = (key, weights, zero)
             h = zero
-        return torch._VF.gru(x, h.contiguous(), weights, True, self.num_layers, 0.0, False, False, False)
+        return self._run_gru(x, h, weights, training=False)

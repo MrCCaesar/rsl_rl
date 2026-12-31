@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import torch
 import torch.nn as nn
+from collections.abc import Callable
 from typing import Union
 
 from rsl_rl.utils import unpad_trajectories
@@ -25,11 +26,20 @@ class RNN(nn.Module):
     This network is used to store the hidden state of the policy. It currently supports GRU and LSTM.
     """
 
-    def __init__(self, input_size: int, hidden_dim: int = 256, num_layers: int = 1, type: str = "lstm") -> None:
-        """Initialize a GRU or LSTM module with internal hidden-state storage."""
+    def __init__(
+        self,
+        input_size: int,
+        hidden_dim: int = 256,
+        num_layers: int = 1,
+        type: str | Callable[[int, int], nn.Module] = "lstm",
+    ) -> None:
+        """Build a recurrent core from a name or a factory with a bound input representation."""
         super().__init__()
-        rnn_cls = nn.GRU if type.lower() == "gru" else nn.LSTM
-        self.rnn = rnn_cls(input_size=input_size, hidden_size=hidden_dim, num_layers=num_layers)
+        if isinstance(type, str):
+            rnn_cls = nn.GRU if type.lower() == "gru" else nn.LSTM
+            self.rnn = rnn_cls(input_size=input_size, hidden_size=hidden_dim, num_layers=num_layers)
+        else:
+            self.rnn = type(hidden_dim, num_layers)
         self.hidden_state = None
 
     def forward(

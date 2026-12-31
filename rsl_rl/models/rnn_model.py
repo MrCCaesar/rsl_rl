@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 import torch
 import torch.nn as nn
+from collections.abc import Callable
 from tensordict import TensorDict
 
 from rsl_rl.models.mlp_model import MLPModel
@@ -38,7 +39,7 @@ class RNNModel(MLPModel):
         obs_normalization: bool = False,
         network_cfg: dict | None = None,
         distribution_cfg: dict | None = None,
-        rnn_type: str = "lstm",
+        rnn_type: str | Callable[[int, int], nn.Module] = "lstm",
         rnn_hidden_dim: int = 256,
         rnn_num_layers: int = 1,
     ) -> None:
@@ -54,7 +55,7 @@ class RNNModel(MLPModel):
             obs_normalization: Whether to normalize the observations before feeding them to the MLP.
             network_cfg: Configuration dictionary for the network after the RNN. ``None`` uses the default MLP.
             distribution_cfg: Configuration dictionary for the output distribution.
-            rnn_type: Type of RNN to use ("lstm" or "gru").
+            rnn_type: "lstm", "gru", or a factory taking hidden width and layer count.
             rnn_hidden_dim: Dimension of the RNN hidden state.
             rnn_num_layers: Number of RNN layers.
         """

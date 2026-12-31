@@ -283,6 +283,37 @@ def test_action_conditioned_cnn(output_dim: int) -> None:
         model.as_onnx()
 
 
+def test_se_cnn_encoders(capsys: pytest.CaptureFixture[str]) -> None:
+    """Distinguish newly built encoders from shared ones and preserve spatial reflection."""
+    from rsl_rl.models import SECNNModel
+
+    x = torch.randn(NUM_ENVS, 2, IMG_H, IMG_W)
+    obs = TensorDict({"image": x}, batch_size=[NUM_ENVS])
+    groups = {"critic": ["image"]}
+    cfg = {"observations": {"image": {"flip": "horizontal"}}}
+    model = SECNNModel(obs, groups, "critic", 1, equivariance_cfg=cfg, cnn_cfg=CNN_CFG, hidden_dims=[8])
+    assert "Sharing CNN encoders" not in capsys.readouterr().out
+    shared = SECNNModel(obs, groups, "critic", 1, equivariance_cfg=cfg, cnns=model.cnns, hidden_dims=[8])
+    encoder = model.cnns["image"]
+    assert shared.cnns["image"] is encoder
+    torch.testing.assert_close(encoder(x.flip(-1)), encoder.output_spec.apply(encoder(x)), atol=1e-5, rtol=1e-5)
+
+
+def test_se_cnn_initializes_only_shared_weights() -> None:
+    """Initialize only the stored filters, using the full input width of each convolution."""
+    from unittest.mock import patch
+
+    from rsl_rl.modules import SECNN
+
+    with patch.object(torch.nn.init, "kaiming_uniform_", wraps=torch.nn.init.kaiming_uniform_) as initialize:
+        encoder = SECNN((16, 16), 3, [4, 8], [4, 3], stride=2)
+
+    weights = [call.args[0] for call in initialize.call_args_list]
+    assert [w.shape for w in weights] == [(2, 3, 4, 4), (4, 4, 3, 3)]
+    assert weights[0] is encoder[0].weight
+    assert weights[1] is encoder[2].weight
+
+
 def test_se_cnn_grid() -> None:
     """Reject offset grids and preserve reflection through two convolutions and pooling."""
     from rsl_rl.modules import SECNN

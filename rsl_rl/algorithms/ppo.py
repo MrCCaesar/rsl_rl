@@ -397,6 +397,7 @@ class PPO:
         actor: MLPModel = actor_class(obs, cfg["obs_groups"], "actor", env.num_actions, **actor_cfg).to(device)
         print(f"Actor Model: {actor}")
         if alg_cfg.pop("share_cnn_encoders", None):
+            print("Sharing CNN encoders between actor and critic, the critic CNN configuration is ignored.")
             critic_cfg["cnns"] = actor.cnns
         critic: MLPModel = critic_class(obs, cfg["obs_groups"], "critic", 1, **critic_cfg).to(device)
         print(f"Critic Model: {critic}")

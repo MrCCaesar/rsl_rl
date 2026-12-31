@@ -27,21 +27,17 @@ class _CheckWidth(nn.Module):
         return x
 
 
-class _MirrorConv(nn.Module):
-    def __init__(self, conv: nn.Conv2d, input_width: int | None) -> None:
-        super().__init__()
-        self.weight = nn.Parameter(conv.weight[::2].detach().clone())
-        self.bias = nn.Parameter(conv.bias[::2].detach().clone())
-        self.stride = conv.stride
-        self.padding = conv.padding
-        self.padding_mode = conv.padding_mode
-        self.dilation = conv.dilation
-        self.check_width = _CheckWidth(input_width) if input_width is not None else None
+class _MirrorConv(nn.Conv2d):
+    def __init__(self, out_channels: int, **kwargs: Any) -> None:
+        super().__init__(out_channels=out_channels // 2, **kwargs)
+        self.out_channels = out_channels
+        self.check_width: _CheckWidth | None = None
 
     def expanded(self) -> tuple[torch.Tensor, torch.Tensor]:
-        reflected = self.weight.flip(-1)
-        if self.check_width is None:
-            reflected = reflected.unflatten(1, (-1, 2)).flip(2).flatten(1, 2)
+        if self.check_width is not None:
+            reflected = self.weight.flip(-1)
+        else:
+            reflected = self.weight.unflatten(1, (-1, 2)).flip((2, -1)).flatten(1, 2)
         return torch.stack((self.weight, reflected), 1).flatten(0, 1), self.bias.repeat_interleave(2)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -50,12 +46,7 @@ class _MirrorConv(nn.Module):
     def convolve(self, x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor) -> torch.Tensor:
         if self.check_width is not None:
             x = self.check_width(x)
-        padding = self.padding
-        if self.padding_mode != "zeros":
-            h, w = padding
-            x = nn.functional.pad(x, (w, w, h, h), mode=self.padding_mode)
-            padding = (0, 0)
-        return nn.functional.conv2d(x, weight, bias, self.stride, padding, self.dilation)
+        return self._conv_forward(x, weight, bias)
 
     @torch.no_grad()
     def materialize(self) -> nn.Module:
@@ -79,6 +70,8 @@ class _MirrorConv(nn.Module):
 class SECNN(SequentialExecution, CNN):
     """Lift horizontally mirrored images into pairs of reflected feature maps."""
 
+    _conv_cls = _MirrorConv
+
     def __init__(
         self,
         input_dim: tuple[int, int],
@@ -93,12 +86,10 @@ class SECNN(SequentialExecution, CNN):
             raise ValueError("SECNN requires positive even output channels.")
         super().__init__(input_dim, input_channels, output_channels, kernel_size, stride, **kwargs)
         width = input_dim[1]
-        first = True
+        self[0].check_width = _CheckWidth(width)
         for idx, layer in enumerate(self):
-            if isinstance(layer, nn.Conv2d):
+            if isinstance(layer, _MirrorConv):
                 k, s, p, d = layer.kernel_size[1], layer.stride[1], layer.padding[1], layer.dilation[1]
-                self[idx] = _MirrorConv(layer, width if first else None)
-                first = False
             elif isinstance(layer, nn.MaxPool2d):
                 k, s, p, d = layer.kernel_size, layer.stride, layer.padding, layer.dilation
             elif isinstance(layer, (nn.AdaptiveMaxPool2d, nn.AdaptiveAvgPool2d)):
@@ -116,8 +107,9 @@ class SECNN(SequentialExecution, CNN):
                 )
             width = span // s + 1
         channels = output_channels[-1]
-        self.output_spec = MirrorSpec.paired(channels)
-        if self.output_channels is None:
+        if self.output_channels is not None or self.output_dim == channels:
+            self.output_spec = MirrorSpec.paired(channels)
+        else:
             permutation = torch.arange(self.output_dim).reshape(channels // 2, 2, -1, width).flip((1, 3)).flatten()
             self.output_spec = MirrorSpec(tuple(permutation.tolist()), (1,) * len(permutation))
 

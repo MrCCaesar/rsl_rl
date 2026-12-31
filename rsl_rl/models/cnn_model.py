@@ -59,7 +59,6 @@ class CNNModel(MLPModel):
         if cnns is not None:
             if set(cnns.keys()) != set(self.obs_groups_2d):
                 raise ValueError("The 2D observations must be identical for all models sharing CNN encoders.")
-            print("Sharing CNN encoders between models, the CNN configurations of the receiving model are ignored.")
         else:
             if cnn_cfg is None:
                 raise ValueError("CNN configurations must be provided if CNNs are not shared.")

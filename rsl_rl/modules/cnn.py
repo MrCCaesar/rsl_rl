@@ -20,6 +20,8 @@ class CNN(nn.Sequential):
     and optional pooling. The final output can be flattened.
     """
 
+    _conv_cls = nn.Conv2d
+
     def __init__(
         self,
         input_dim: tuple[int, int],
@@ -71,7 +73,7 @@ class CNN(nn.Sequential):
             )
 
             layers.append(
-                nn.Conv2d(
+                self._conv_cls(
                     in_channels=last_channels,
                     out_channels=output_channels[idx],
                     kernel_size=k,

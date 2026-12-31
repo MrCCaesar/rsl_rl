@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import torch.nn as nn
+from functools import partial
 from tensordict import TensorDict
 from typing import Any
 
@@ -100,8 +101,9 @@ class _SEModel:
             kwargs["cnns"] = cnns
             latent = MirrorSpec.concat(vectors, *(cnns[k].output_spec for k in images))
         if isinstance(self, RNNModel):
-            if kwargs.setdefault("rnn_type", "gru").lower() != "gru":
+            if kwargs.get("rnn_type", "gru").lower() != "gru":
                 raise ValueError("SEGRUModel only supports GRU.")
+            kwargs["rnn_type"] = partial(SEGRU, vectors)
             latent = MirrorSpec.paired(kwargs.get("rnn_hidden_dim", 256))
         output = MirrorSpec.identity(output_dim)
         if isinstance(self, (QMLPModel, QCNNModel)):
@@ -148,8 +150,6 @@ class _SEModel:
         )
         if obs_normalization and len(vectors):
             self.obs_normalizer = SEEmpiricalNormalization(vectors)
-        if isinstance(self, RNNModel):
-            self.rnn.rnn = SEGRU(vectors, self.latent_dim, kwargs.get("rnn_num_layers", 1))
 
     def _export(self, onnx: bool) -> nn.Module:
         model = copy.copy(self)

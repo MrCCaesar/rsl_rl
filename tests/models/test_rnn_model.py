@@ -294,6 +294,23 @@ class TestRNNModelONNXExport:
             assert [o.name for o in loaded.graph.output] == onnx_model.output_names
 
 
+def test_se_gru_construction() -> None:
+    """Build the paired core without initializing a temporary GRU."""
+    from unittest.mock import patch
+
+    from rsl_rl.models import SEGRUModel
+    from rsl_rl.modules import SEGRU, MirrorSpec
+
+    obs = make_obs(NUM_ENVS, OBS_DIM)
+    cfg = {"observations": {"policy": MirrorSpec.paired(OBS_DIM)}}
+    with patch.object(torch.nn.GRU, "reset_parameters", side_effect=AssertionError("Unexpected ordinary GRU")):
+        model = SEGRUModel(
+            obs, {"critic": ["policy"]}, "critic", 1, equivariance_cfg=cfg, rnn_hidden_dim=8, rnn_num_layers=2
+        )
+    assert isinstance(model.rnn.rnn, SEGRU)
+    assert model.rnn.rnn.num_layers == 2
+
+
 @torch.no_grad()
 def test_se_gru_export_state() -> None:
     """Compare recurrent policy outputs and state across steps and after reset."""
