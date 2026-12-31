@@ -270,18 +270,15 @@ class CudaExecution:
             or any(m._forward_hooks or m._forward_pre_hooks or m._backward_hooks for m in self._modules.values())
         ):
             return self._eager(*args)
-        training = torch.is_grad_enabled()
-        if hasattr(self, "_gru_inference"):
-            if not training:
-                return self._gru_inference(*args)
-            if not self.training:
-                return self._eager(*args)
-        attr = "_training_cache" if training else "_inference_cache"
+        return self._execute_cuda(args, torch.is_grad_enabled())
+
+    def _execute_cuda(self, args: Tensors, grad_enabled: bool) -> Tensor | Tensors:
+        attr = "_training_cache" if grad_enabled else "_inference_cache"
         state = self.__dict__.get(attr)
         if state is None:
             state = _Execution()
             setattr(self, attr, state)
-        return state.call(self, args, training)
+        return state.call(self, args, grad_enabled)
 
 
 class SequentialExecution(CudaExecution):

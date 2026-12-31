@@ -351,21 +351,46 @@ def test_se_gru_nonzero_state() -> None:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph replay requires CUDA")
+def test_se_cuda_gru_modes_and_cache() -> None:
+    """Keep gradient mode separate from eval and release packed weights for outer capture."""
+    from rsl_rl.modules import SEGRU, MirrorSpec
+    from rsl_rl.utils import CudaGraphCallable
+
+    gru = SEGRU(MirrorSpec.paired(4), 8).cuda().eval()
+    x = torch.randn(4, 3, 4, device="cuda")
+    gru(x)
+    assert "_training_cache" not in vars(gru) and "_dense" not in vars(gru)
+
+    with torch.no_grad():
+        gru.train()(x)
+        _, weights, zero = gru._dense
+        assert zero is not None
+        gru.eval()(x)
+        assert gru._dense[1] is weights and gru._dense[2] is zero
+        gru(x[:, :2])
+        assert gru._dense[1] is weights and gru._dense[2].size(1) == 2
+        with CudaGraphCallable.capture_scope():
+            gru(x)
+        assert "_dense" not in vars(gru)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph replay requires CUDA")
 def test_se_cuda_gru_replay() -> None:
     """Preserve both output derivatives and refresh packed weights after updates."""
     from rsl_rl.modules import SEGRU, MirrorSpec
 
     gru = SEGRU(MirrorSpec.paired(4), 8).cuda()
-    x = torch.randn(4, 3, 4, device="cuda")
+    x = torch.randn(4, 3, 4, device="cuda", requires_grad=True)
     h = torch.randn(1, 3, 8, device="cuda", requires_grad=True)
     for _ in range(5):
         with torch.no_grad():
             gru(x, h)
         gru(x, h)[0].sum().backward()
+    assert gru._training_cache.graph is not None
     with torch.no_grad():
         next(gru.parameters()).add_(0.1)
         torch.testing.assert_close(gru(x, h), gru._eager(x, h))
-    inputs = (h, *gru.parameters())
+    inputs = (x, h, *gru.parameters())
     y, last = gru(x, h)
     actual = torch.autograd.grad(y.square().mean() + last.sum(), inputs)
     y, last = gru._eager(x, h)

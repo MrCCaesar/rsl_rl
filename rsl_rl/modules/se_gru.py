@@ -11,7 +11,7 @@ import torch
 import torch.nn as nn
 
 from rsl_rl.modules.mirror import MirrorSpec
-from rsl_rl.modules.se_execution import CudaExecution
+from rsl_rl.modules.se_execution import CudaExecution, Tensors
 from rsl_rl.modules.se_mlp import SELinear
 
 
@@ -46,6 +46,13 @@ class SEGRU(CudaExecution, nn.Module):
         if h is not None and h.shape != (self.num_layers, x.size(1), self.hidden_size):
             raise ValueError("Expected SEGRU hidden state with shape [layers, batch, hidden_size].")
         return self._execute(x) if h is None else self._execute(x, h)
+
+    def _execute_cuda(self, args: Tensors, grad_enabled: bool) -> torch.Tensor | Tensors:
+        if not grad_enabled:
+            return self._gru_inference(*args)
+        if not self.training:
+            return self._eager(*args)
+        return super()._execute_cuda(args, grad_enabled)
 
     def _eager(self, x: torch.Tensor, h: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
         if h is None:
