@@ -1,10 +1,14 @@
 # TrustLoco 在 rsl_rl 6.1 的算法设计
 
-2026-12-31 · 修订 5 · 单网格与 Newton MJWarp · [需求修订 11](requirements.md) · [基线接口核对](experiments.md) · [r3la 整体方案](../../../../r3la/docs/issues/trustloco/technical-design.md)
+2026-12-31 · 修订 7 · 原生训练入口 · [需求修订 14](requirements.md) · [基线接口核对](experiments.md) · [r3la 整体方案](../../../../r3la/docs/issues/trustloco/technical-design.md)
 
 **复用 OnPolicyRunner 和 PPO 的采样、GAE、裁剪更新。** 沿用 TrustLocoPPO 子类和专用 actor。把学生视觉时序训练与 PPO 的随机小批分开。训练早期学生虽然不控制机器人，仍然要在每个环境积累 GRU 状态和蒸馏样本。部署时只运行学生、共享动作头和已标定的 VTE。
 
 本稿固定 [论文第 3 节](https://arxiv.org/pdf/2612.23745#page=3)、[上游 4577e8b](https://github.com/ShengqianChen/TrustLoco/blob/4577e8b0b90489a41b6d6d53b88e67a1334ce349/trustloco/config.py) 和本地 main `ed23648`。提交 `5fd0a59` 的 57 维结果属于修订 2。工作树已切换为 55 维，见 [E08](experiments.md) 中的全套测试和短训练结果。
+
+修订 7 直接使用 `isaaclab train`。由 r3la 的 [TrustLocoRunner](../../../../r3la/src/r3la/tasks/trustloco/runner.py) 继承 OnPolicyRunner 的训练和保存流程，补充本地包校验、逐轮统计与续训计数检查。原生入口控制设备、日志目录及模型加载，PPO、辅助网络与窗口协议不变。
+
+修订 6 将四类地形的配置和生成留在 r3la 的 `terrains/`。地形类别仍按平地、高台、沟壑、楼梯映射至 0–3。Viser 仅显示场景，未接入视觉分支。训练、采集和回放的启动方式见 [r3la 运行指南](../../../../r3la/docs/issues/trustloco/runbook.md)。
 
 修订 5 对齐 Newton MJWarp 默认后端和 0.075 m 表面单网格。保留 OVPhysX 对照，算法代码和输入输出协议不变。
 
@@ -230,7 +234,9 @@ $$
 | `rsl_rl/storage/depth_sequence.py` | 有序帧、跨轮尾段、重置位和分段读取 |
 | `tests/algorithms/test_trustloco_ppo.py`、`tests/modules/test_trust_fusion.py`、`tests/modules/test_visual_trust.py` | 分别覆盖更新及恢复、时序掩码、标定与拒绝 |
 
-保留默认 PPO、RolloutStorage 和 OnPolicyRunner。配置通过完整类路径解析，先不扩展通用 API。若未来使用多卡，独立网络还需显式广播和梯度归约，当前设计不宣称已覆盖。
+保留 PPO、RolloutStorage 和 OnPolicyRunner 的通用实现。配置通过完整类路径解析，不扩展通用 API。原生 CLI 具备多 GPU 参数，但 TrustLocoPPO 只允许单设备 FP32，独立网络还需显式广播和梯度归约。
+
+`--checkpoint` 默认恢复策略及辅助优化器，`--no-resume_optimizer_state` 通过现有加载选择重置优化器。恢复时校验融合结构、输入窗口和课程，遮挡分组要求相同的环境规模。回放只读取 actor 和辅助网络，不要求重建训练规模。
 
 - **恢复训练。** 扩展 train_mode、eval_mode、save、load 和 get_default_load_cfg。保留基类模型及主优化器，再保存四个辅助网络和优化器、调度计数、冻结状态、分组和随机数状态。runner 的 iter 是已完成轮号，下一轮 k=iter+1。随检查点保存输入时间窗及首帧填充约定。需额外核实 Manager 环境的课程状态保存接口，若没有 checkpoint/restore，需在任务侧补齐地形等级和列号的保存恢复，不能仅凭 runner 权重声称课程已恢复。若仿真不能精确恢复，恢复时开启新回合，清空所有在线状态与残余视觉帧，记录丢弃数，不能把旧尾帧拼入新轨迹。仅在完整恢复仿真和时钟时才恢复未消费窗口及其 AE 游标。
 - **部署。** 覆盖 get_policy，组合仅含 Estimator、Hist、TCF、共享动作头的确定性学生，附带独立 VTE 包。调用端按新帧执行 VTE，传入唯一的本体时序组 policy、原始归一化深度、可信位、全局拒绝、帧标志和显式状态。学生内部复用训练时的本体切片和掩码填充。返回 16 维均值及新隐藏态、保持值。reset(dones) 同步清理 VTE 和学生状态。干净采集显式全信任，不依赖尚未建立的库。常规推理缺标定包应明确报错。

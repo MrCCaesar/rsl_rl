@@ -99,3 +99,15 @@ Newton MJWarp 在 RTX A5000 上完成 4 环境 × 24 步 × 4 轮，退出码 0�
 切换后，原先未跟踪的三个议题目录中文件的 SHA-256 均一致，本地远程跟踪引用未变。rsl_rl 的 dev 分支忽略 `graphify-out/`，切换后两处已有输出目录显示为未跟踪，均保留在原处。
 
 在临时副本复核本次改动，两仓专项检查和 rsl_rl 的 `pre-commit run --all-files` 通过。r3la 全仓的 Ruff 检查、Ruff 格式化、YAML、文件结尾及拼写仍失败，与上次全仓检查日志按行排序后比较一致。检查工具的自动修改仅留在临时副本。日志位于 `/tmp/trust-handoff-AOQc3u/{r3la,rsl_rl}-all.log`。
+
+## E14 · 2026-12-31 · r3la 地形和可视化接入
+
+参见 [r3la E26–E27](../../../../r3la/docs/issues/trustloco/experiments.md)。11 组地图的顶点、面、原点和课程元数据共 88 份数组全部匹配。使用本地 rsl_rl 6.1.0，开启 Viser 和默认无可视化的四轮短训练均产生检查点，损失有限。回放加载短训检查点并输出楼梯超时记录。未修改算法实现或重新开展论文规模评测。
+
+默认 4096 环境和每轮 24 步，开启 Viser 后完成两轮 PPO，13 个损失值均有限，生成 `model_1.pt`。两轮属于启动验证。
+
+## E15 · 2026-12-31 · 原生入口和续训协议
+
+详见 [r3la E28](../../../../r3la/docs/issues/trustloco/experiments.md)。原生 CLI 选择 TrustLocoPPO，短调度从 0–3 续到 4–5，策略优化器步数从 80 增至 120，保存状态 completed=6。修订 13 的检查点配合关闭优化器恢复选项从第 4 轮继续，追加两轮时步数为 40。MLP 消融、原生视频及 OVPhysX 均跑通。rsl_rl 的 TrustLocoPPO、TrustFusion 和 VisualTrust 共 13 项测试通过。未修改 rsl_rl 业务代码。
+
+默认课程的 4096 环境、24 步、两轮验证完成，13 项损失有限。保存的迭代为 1，已完成轮数为 2，课程仍为 3000/5000/7000。见 [r3la E29](../../../../r3la/docs/issues/trustloco/experiments.md)。
