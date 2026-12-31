@@ -126,11 +126,18 @@ class ResidualMLP(nn.Module):
 
         self.output_shape = (output_dim,) if isinstance(output_dim, int) else tuple(output_dim)
         total_out_dim = reduce(lambda x, y: x * y, self.output_shape)
+        wide_dim = hidden_dim * expansion
 
         self.input_norm = nn.BatchNorm1d(input_dim, momentum=batch_norm_momentum)
         self.input_layer = nn.Linear(input_dim, hidden_dim, bias=False)
         self.blocks = nn.ModuleList([
-            _ResidualBlock(hidden_dim, expansion, batch_norm_momentum) for _ in range(num_blocks)
+            _ResidualBlock(
+                nn.Linear(hidden_dim, wide_dim, bias=False),
+                nn.BatchNorm1d(wide_dim, momentum=batch_norm_momentum),
+                nn.Linear(wide_dim, hidden_dim, bias=False),
+                nn.BatchNorm1d(hidden_dim, momentum=batch_norm_momentum),
+            )
+            for _ in range(num_blocks)
         ])
         self.output_norm = nn.RMSNorm(hidden_dim, eps=1e-6)
         self.output_layer = nn.Linear(hidden_dim, total_out_dim)
@@ -180,13 +187,13 @@ class ResidualMLP(nn.Module):
 class _ResidualBlock(nn.Module):
     """Inverted-bottleneck residual block with batch normalization."""
 
-    def __init__(self, hidden_dim: int, expansion: int, batch_norm_momentum: float) -> None:
+    def __init__(self, linear1: nn.Module, norm1: nn.Module, linear2: nn.Module, norm2: nn.Module) -> None:
         """Initialize the expanded linear layers and batch normalization."""
         super().__init__()
-        self.linear1 = nn.Linear(hidden_dim, hidden_dim * expansion, bias=False)
-        self.norm1 = nn.BatchNorm1d(hidden_dim * expansion, momentum=batch_norm_momentum)
-        self.linear2 = nn.Linear(hidden_dim * expansion, hidden_dim, bias=False)
-        self.norm2 = nn.BatchNorm1d(hidden_dim, momentum=batch_norm_momentum)
+        self.linear1 = linear1
+        self.norm1 = norm1
+        self.linear2 = linear2
+        self.norm2 = norm2
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Apply the residual block and add the input."""

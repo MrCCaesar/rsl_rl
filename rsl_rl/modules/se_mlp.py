@@ -15,7 +15,7 @@ from collections.abc import Iterator, Sequence
 
 from rsl_rl.modules._se_pair_ops import TRITON_AVAILABLE, _PairNorm, _PairProduct, _PairTransform
 from rsl_rl.modules.mirror import MirrorSpec
-from rsl_rl.modules.mlp import ResidualMLP
+from rsl_rl.modules.mlp import ResidualMLP, _ResidualBlock
 from rsl_rl.modules.se_execution import CudaExecution, SequentialExecution
 from rsl_rl.utils import resolve_nn_activation
 
@@ -247,22 +247,28 @@ class ResidualSEMLP(CudaExecution, ResidualMLP):
         expansion: int = 4,
         batch_norm_momentum: float = 0.01,
     ) -> None:
-        """Preserve the residual layout and replace every feature transform."""
-        width = output_dim if isinstance(output_dim, int) else math.prod(output_dim)
-        if len(input_spec) != input_dim or len(output_spec) != width:
+        """Build the residual network with mirror-equivariant layers."""
+        nn.Module.__init__(self)
+        self.output_shape = (output_dim,) if isinstance(output_dim, int) else tuple(output_dim)
+        if not self.output_shape or len(input_spec) != input_dim or len(output_spec) != math.prod(self.output_shape):
             raise ValueError("ResidualSEMLP mirror dimensions must match the input and output.")
         hidden = MirrorSpec.paired(hidden_dim)
         wide = MirrorSpec.paired(hidden_dim * expansion)
-        super().__init__(input_dim, output_dim, hidden_dim, num_blocks, expansion, batch_norm_momentum)
+
         self.input_norm = SEBatchNorm1d(input_spec, batch_norm_momentum)
         self.input_layer = SELinear(input_spec, hidden, bias=False)
-        for block in self.blocks:
-            block.linear1 = SELinear(hidden, wide, bias=False)
-            block.norm1 = SEBatchNorm1d(wide, batch_norm_momentum)
-            block.linear2 = SELinear(wide, hidden, bias=False)
-            block.norm2 = SEBatchNorm1d(hidden, batch_norm_momentum)
+        self.blocks = nn.ModuleList([
+            _ResidualBlock(
+                SELinear(hidden, wide, bias=False),
+                SEBatchNorm1d(wide, batch_norm_momentum),
+                SELinear(wide, hidden, bias=False),
+                SEBatchNorm1d(hidden, batch_norm_momentum),
+            )
+            for _ in range(num_blocks)
+        ])
         self.output_norm = SERMSNorm(hidden_dim)
         self.output_layer = SELinear(hidden, output_spec)
+
         for layer in self.modules():
             if isinstance(layer, SELinear):
                 nn.init.orthogonal_(layer.weight)

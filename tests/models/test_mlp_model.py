@@ -498,6 +498,23 @@ def test_residual_se_capture_fallback(autocast: bool) -> None:
     assert "_inference_cache" not in vars(model)
 
 
+def test_residual_se_mlp_initializes_only_shared_weights() -> None:
+    """Apply orthogonal initialization once per shared weight without constructing ordinary linear layers."""
+    from unittest.mock import patch
+
+    from rsl_rl.modules import MirrorSpec, ResidualSEMLP, SELinear
+
+    spec = MirrorSpec.paired(4)
+    with (
+        patch.object(torch.nn.Linear, "reset_parameters", side_effect=AssertionError("Unexpected dense layer")),
+        patch.object(torch.nn.init, "orthogonal_", wraps=torch.nn.init.orthogonal_) as orthogonal,
+    ):
+        model = ResidualSEMLP(4, 4, input_spec=spec, output_spec=spec, hidden_dim=8, num_blocks=1)
+
+    weights = [layer.weight for layer in model.modules() if isinstance(layer, SELinear)]
+    assert [id(call.args[0]) for call in orthogonal.call_args_list] == [id(weight) for weight in weights]
+
+
 def test_residual_se_mlp_projection() -> None:
     """Project expanded rows and retain symmetry with signed inputs and outputs."""
     from rsl_rl.modules import MirrorSpec, ResidualSEMLP, SELinear
