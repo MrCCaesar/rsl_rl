@@ -85,3 +85,17 @@ r3la 真实 OVPhysX CPU，四类地形，4 环境、每轮 24 步、seed 0。学
 
 [r3la E22–E23](../../../../r3la/docs/issues/trustloco/experiments.md) 和[本机分段日志](/tmp/trust-impl-sZKzzn/full.log) 记录硬件、窗口和采样限制。10×40、4096 环境、每轮 24 步。2 轮常规加 5 轮计时，损失均有限，critic 输入 825 维。计时 5 轮平均采样 3.298 s、学习 2.022 s。三轮有完整 8 帧时序窗口，两轮没有。视觉自编码器与融合蒸馏合计约占学习阶段 80%。标准 PPO 主更新平均 295 ms。未改变算法、损失或梯度计算。
 [本仓测试](/tmp/trust-impl-sZKzzn/rltest.log) 312 项通过、1 项跳过。双后端全图、续训、采集和评估结果见 [r3la E24](../../../../r3la/docs/issues/trustloco/experiments.md)。
+
+## E13 · 2026-12-31 · 主目录切换与短训练
+
+在 `/home/sevnce-mr/r3la` 执行以下命令。日志中的模块路径均来自两个主目录，提交分别为 r3la `5bac584` 和 rsl_rl `7aad4cc`，唯一 rsl_rl 提供包为 `rsl-rl-lib` 6.1.0。
+
+```sh
+OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 .venv/bin/python -u scripts/trustloco/train.py /tmp/trust-handoff-AOQc3u/smoke --device cuda:0 --smoke
+```
+
+Newton MJWarp 在 RTX A5000 上完成 4 环境 × 24 步 × 4 轮，退出码 0。逐行读取 `updates.jsonl`，第 0 至 3 轮的全部 26 个损失值均有限，生成 `model_3.pt`。该测试只验证短调度和本地导入。重跑时需更换输出目录。临时日志在 `/tmp/trust-handoff-AOQc3u/smoke.log`，不随仓库分发。
+
+切换后，原先未跟踪的三个议题目录中文件的 SHA-256 均一致，本地远程跟踪引用未变。rsl_rl 的 dev 分支忽略 `graphify-out/`，切换后两处已有输出目录显示为未跟踪，均保留在原处。
+
+在临时副本复核本次改动，两仓专项检查和 rsl_rl 的 `pre-commit run --all-files` 通过。r3la 全仓的 Ruff 检查、Ruff 格式化、YAML、文件结尾及拼写仍失败，与上次全仓检查日志按行排序后比较一致。检查工具的自动修改仅留在临时副本。日志位于 `/tmp/trust-handoff-AOQc3u/{r3la,rsl_rl}-all.log`。
