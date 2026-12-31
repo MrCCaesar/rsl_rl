@@ -18,7 +18,7 @@ from rsl_rl.models.trustloco import split_policy
 def _build() -> tuple[TrustLocoPPO, TensorDict]:
     torch.manual_seed(5)
     obs = TensorDict(
-        {k: torch.randn(4, d) for k, d in {"policy": 627, "scan": 176, "velocity": 3, "priv": 41}.items()}, [4]
+        {k: torch.randn(4, d) for k, d in {"policy": 605, "scan": 176, "velocity": 3, "priv": 41}.items()}, [4]
     )
     obs.update(
         dict(
@@ -48,15 +48,23 @@ def _build() -> tuple[TrustLocoPPO, TensorDict]:
 def test_order_and_sizes() -> None:
     """The current frame appears only once and is excluded from both history encoders."""
     alg, obs = _build()
-    obs["policy"] = torch.arange(4 * 627).reshape(4, 627).float()
+    obs["policy"] = torch.arange(4 * 605).reshape(4, 605).float()
     data = critic_inputs(obs)
-    torch.testing.assert_close(data["current"], obs["policy"][:, -57:])
-    torch.testing.assert_close(data["history"], obs["policy"][:, :-57])
-    assert alg.critic.get_latent(data).shape == (4, 847)
+    torch.testing.assert_close(data["current"], obs["policy"][:, -55:])
+    torch.testing.assert_close(data["history"], obs["policy"][:, :-55])
+    assert alg.critic.get_latent(data).shape == (4, 825)
+    assert alg.actor.mlp[0].in_features == 110
+    assert alg.aux["fusion"].motion[0].in_features == 275
     assert "depth" not in alg.storage.observations.keys(include_nested=False)
     assert [student_count(k, 4, 3000, 5000) for k in (2999, 3000, 4000, 5000)] == [0, 0, 2, 4]
     with pytest.raises(ValueError):
-        split_policy(obs["policy"][:, :570])
+        split_policy(obs["policy"][:, :550])
+    with pytest.raises(ValueError):
+        split_policy(torch.zeros(4, 627))
+    state = alg.save()
+    state["trustloco"]["window"] = (11, 57, "oldest_first", "repeat_first")
+    with pytest.raises(ValueError, match="Incompatible policy window"):
+        alg.load(state)
 
 
 @pytest.mark.parametrize(("k", "fresh"), [(0, True), (4000, True), (4000, False), (5000, True), (7000, True)])
@@ -115,7 +123,7 @@ def test_visual_windows_and_resume() -> None:
                 torch.testing.assert_close(alg.storage.rewards[i, :, 0], bootstrap)
             if rollout == 0:
                 assert alg.sequence.frames[1].reset.tolist() == [True, False, False, False]
-                torch.testing.assert_close(alg.sequence.frames[0].history.flatten(1), obs["policy"][:, -342:-57])
+                torch.testing.assert_close(alg.sequence.frames[0].history.flatten(1), obs["policy"][:, 275:550])
             h = alg.hidden.clone()
             alg.compute_returns(obs)
             torch.testing.assert_close(alg.hidden, h)

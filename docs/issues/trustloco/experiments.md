@@ -57,3 +57,31 @@
 ## E06 · 2026-12-31 · 跨仓短调度
 
 r3la 真实 OVPhysX CPU，四类地形，4 环境、每轮 24 步、seed 0。学生开始、全学生、遮挡分别设为 0、2、3。保留完整模型宽度和 5×4 PPO 更新。主运行每轮 AE 消费 5 帧，完整八帧序列数 0、1、0、1，余量 5、2、7、4。回调测得每秒环境步约 160、127、152、132，含启动或记录开销，不作优化比较。另用 MLP 消融独立跑 4 轮。见 [主模型日志](/tmp/tl-run-pvRhFp/train/updates.jsonl)、[消融日志](/tmp/tl-run-pvRhFp/mlp/updates.jsonl)。全仓钩子在隔离副本运行，未影响工作树。
+
+## E07 · 2026-12-31 · 显式 55 维输入的可行性
+
+- 使用当前 `5fd0a59` 的 TrustLocoPPO 工厂，r3la 虚拟环境，CPU FP32，seed 0，OMP 和 MKL 各 2 线程。仅在内存传入 `frame_width=55`，4 行递增编号的 605 维输入，4 种地形，新帧，k=4000。actor、critic 隐层均为 512/256/128。分别构造 TCF、MLP 两种模型。
+- 两种模型均通过张量断言。critic 逐列等于当前 55、扫描 176、实际速度 3、特权 41、前十帧 550 的拼接。视觉序列本体等于 `policy[:, 275:550]`。actor 输入为 [4,110]，critic 为 [4,825]，训练采样与独立学生均得到有限的 [4,16] 动作。
+- 保存的窗口元数据为 `(11,55,"oldest_first","repeat_first")`，将内存副本的宽度改为 57，两种模型均拒绝加载。只测试了窗口元数据校验。未运行旧权重迁移、反向传播、真实环境步进或新规格训练。
+
+## E08 · 2026-12-31 · 修订 3 算法回归与联调
+
+- 本机 Python 3.12，CPU，OMP 与 MKL 各 2 线程，隐藏 CUDA 后执行全套 pytest，[305 项通过、8 项跳过](/tmp/trustloco-v3-sfmoKt/s3-rl.log)。检查 11×55、actor 110、critic 825、TCF 275、旧宽度及窗口拒载、动作概率重放、监督梯度、末步估值、辅助优化器和续训状态。
+- 用 r3la 的四环境 OVPhysX 短课程，seed 0，每轮 24 步，切换点 0/2/3。[CPU TCF](/tmp/trustloco-v3-sfmoKt/train/updates.jsonl)、[CPU MLP](/tmp/trustloco-v3-sfmoKt/mlp/updates.jsonl)、[A5000 TCF](/tmp/trustloco-v3-sfmoKt/cuda/updates.jsonl) 各 4 轮。学生比例依次为 0、0.5、1、1，完整视觉窗口数为 0、1、0、1，沟壑始终全可见。保存的窗口为 `(11,55,"oldest_first","repeat_first")`。[CPU 续训](/tmp/trustloco-v3-sfmoKt/resume/updates.jsonl) 从 model_3.pt 接续 4–7 轮。独立学生采集、全遮挡和 4096 环境试验见 [r3la E09–E10](../../../../r3la/docs/issues/trustloco/experiments.md)。尚未完成正式策略训练。
+
+## E09 · 2026-12-31 · Newton MJWarp 接口验证
+
+同级工作树的 [r3la E11–E14](../../../../r3la/docs/issues/trustloco/experiments.md) 记录完整设置与限制。保留本仓 PPO 和 55×11、825 维输入，临时调整 r3la 仿真配置。首次全图试验因临时目录同名包影响 MLPModel 查找而失败，修正临时导入路径后，[10×40 Heightfield](/tmp/trust-r4-MuclSG/hf4096b.log) 和 [10×10 Mesh](/tmp/trust-r4-MuclSG/mesh10.log) 分别完成 4096 环境、每轮 24 步、正式调度两轮，损失有限。未验证完整调度、收敛、硬限速或跨后端轨迹一致性。
+
+## E10 · 2026-12-31 · 地形接入检查
+
+[r3la E15–E17](../../../../r3la/docs/issues/trustloco/experiments.md) 验证原生四类、同轮廓直道以及局部粗糙带，各完成 4096 环境、每轮 24 步的两轮 PPO，损失有限。上述训练只覆盖早期，未比较 TCF、AE、VTE 的误判率和通过率。
+
+## E11 · 2026-12-31 · 全图三档网格与视觉输入
+
+[r3la E18–E21](../../../../r3la/docs/issues/trustloco/experiments.md) 及[截图总览](../../../../r3la/docs/issues/trustloco/evidence/resolution/overview.jpg) 对比 0.075、0.10、0.15 m。三档均完成 10×40 地图、4096 环境、24 步两轮 PPO，损失有限。相对 r3la 当前网格，960 帧平均绝对深度差分别为 6.31、8.15、11.35 mm。该比较固定现有纵向轮廓，未检验官方窄通道、特征分布或信任阈值。未变更算法接口及默认配置。
+
+## E12 · 2026-12-31 · Newton 全图与 PPO 分段计时
+
+[r3la E22–E23](../../../../r3la/docs/issues/trustloco/experiments.md) 和[本机分段日志](/tmp/trust-impl-sZKzzn/full.log) 记录硬件、窗口和采样限制。10×40、4096 环境、每轮 24 步。2 轮常规加 5 轮计时，损失均有限，critic 输入 825 维。计时 5 轮平均采样 3.298 s、学习 2.022 s。三轮有完整 8 帧时序窗口，两轮没有。视觉自编码器与融合蒸馏合计约占学习阶段 80%。标准 PPO 主更新平均 295 ms。未改变算法、损失或梯度计算。
+[本仓测试](/tmp/trust-impl-sZKzzn/rltest.log) 312 项通过、1 项跳过。双后端全图、续训、采集和评估结果见 [r3la E24](../../../../r3la/docs/issues/trustloco/experiments.md)。

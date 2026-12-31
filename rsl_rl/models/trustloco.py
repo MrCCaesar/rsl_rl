@@ -14,7 +14,7 @@ from torch import nn
 from rsl_rl.models.mlp_model import MLPModel
 
 
-def split_policy(policy: torch.Tensor, width: int = 57) -> tuple[torch.Tensor, torch.Tensor]:
+def split_policy(policy: torch.Tensor, width: int = 55) -> tuple[torch.Tensor, torch.Tensor]:
     """Return the current frame and ten strictly earlier frames in chronological order."""
     if policy.ndim != 2 or policy.shape[1] != 11 * width:
         raise ValueError(f"Expected 11 frames of width {width}, got {policy.shape}")

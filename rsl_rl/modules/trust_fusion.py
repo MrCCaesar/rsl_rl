@@ -20,7 +20,7 @@ def masked_image(depth: torch.Tensor, visible: torch.Tensor) -> torch.Tensor:
 class TrustFusion(nn.Module):
     """One visual clock tick. Hidden state belongs to the caller."""
 
-    def __init__(self, width: int = 57, mlp_fusion: bool = False) -> None:
+    def __init__(self, width: int = 55, mlp_fusion: bool = False) -> None:
         """Initialize the model and its buffers."""
         super().__init__()
         self.vision = nn.Sequential(

@@ -14,7 +14,7 @@ def test_masked_pixels_and_state() -> None:
     """Rejected pixels cannot influence adjacent tokens or leak through attention."""
     net = TrustFusion().double()
     depth = torch.rand(2, 55, 85, dtype=torch.double, requires_grad=True)
-    hist = torch.randn(2, 5, 57, dtype=torch.double)
+    hist = torch.randn(2, 5, 55, dtype=torch.double)
     visible = torch.ones(2, 25, dtype=torch.bool)
     visible[0, 0] = False
     visible[1] = False
@@ -58,7 +58,7 @@ def test_mlp_ablation() -> None:
     """Keep identical masked inputs and temporal state without inventing attention weights."""
     model = TrustFusion(mlp_fusion=True)
     inputs = (
-        torch.randn(2, 5, 57),
+        torch.randn(2, 5, 55),
         torch.zeros(2, 25, dtype=torch.bool),
         torch.ones(2, dtype=torch.bool),
         torch.zeros(1, 2, 128),

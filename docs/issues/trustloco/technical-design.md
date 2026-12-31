@@ -1,47 +1,51 @@
 # TrustLoco 在 rsl_rl 6.1 的算法设计
 
-2026-12-31 · 修订 2 评审稿 · [需求修订 1](requirements.md) · [基线接口核对](experiments.md) · [r3la 整体方案](../../../../r3la/docs/issues/trustloco/technical-design.md)
+2026-12-31 · 修订 5 · 单网格与 Newton MJWarp · [需求修订 11](requirements.md) · [基线接口核对](experiments.md) · [r3la 整体方案](../../../../r3la/docs/issues/trustloco/technical-design.md)
 
-**复用 OnPolicyRunner 和 PPO 的采样、GAE、裁剪更新。** 新建 TrustLocoPPO 子类和专用 actor。把学生视觉时序训练与 PPO 的随机小批分开。训练早期学生虽然不控制机器人，仍然要在每个环境积累 GRU 状态和蒸馏样本。部署时只运行学生、共享动作头和已标定的 VTE。
+**复用 OnPolicyRunner 和 PPO 的采样、GAE、裁剪更新。** 沿用 TrustLocoPPO 子类和专用 actor。把学生视觉时序训练与 PPO 的随机小批分开。训练早期学生虽然不控制机器人，仍然要在每个环境积累 GRU 状态和蒸馏样本。部署时只运行学生、共享动作头和已标定的 VTE。
 
-本稿固定 [论文第 3 节](https://arxiv.org/pdf/2612.23745#page=3)、[上游 4577e8b](https://github.com/ShengqianChen/TrustLoco/blob/4577e8b0b90489a41b6d6d53b88e67a1334ce349/trustloco/config.py) 和本地 main `ed23648`。下文区分原版事实和拟议迁移方案，仅完成历史和注意力的独立 CPU 验证，未运行策略训练。
+本稿固定 [论文第 3 节](https://arxiv.org/pdf/2612.23745#page=3)、[上游 4577e8b](https://github.com/ShengqianChen/TrustLoco/blob/4577e8b0b90489a41b6d6d53b88e67a1334ce349/trustloco/config.py) 和本地 main `ed23648`。提交 `5fd0a59` 的 57 维结果属于修订 2。工作树已切换为 55 维，见 [E08](experiments.md) 中的全套测试和短训练结果。
+
+修订 5 对齐 Newton MJWarp 默认后端和 0.075 m 表面单网格。保留 OVPhysX 对照，算法代码和输入输出协议不变。
 
 ## 1. 网络和数据约定
 
-N 为环境数，控制步 t 每 20 ms 一次，视觉时刻 j 每 100 ms 一次。输入键由 [环境方案](../../../../r3la/docs/issues/trustloco/technical-design.md) 定义。设 $o_t$ 为 57 维本体，$h_t$ 为最近十帧，$s_t$ 为 176 维扫描，$u_t$ 为 41 维环境参数，$v_t$ 为已缩放的真实线速度。主实验按上游代码取当前帧之前的十帧作为 $h_t$。下表以输入到输出顺序列维度，隐藏层默认 ELU。
+N 为环境数，控制步 t 每 20 ms 一次，视觉时刻 j 每 100 ms 一次。输入键由 [环境方案](../../../../r3la/docs/issues/trustloco/technical-design.md) 定义。设 $o_t$ 为 55 维本体，$h_t$ 为此前十帧，$s_t$ 为 176 维扫描，$u_t$ 为 41 维环境参数，$v_t$ 为已缩放的真实线速度。主实验按上游代码取当前帧之前的十帧作为 $h_t$。下表以输入到输出顺序列维度，隐藏层默认 ELU。
 
 | 子网 | 结构 | 输出和用途 |
 |---|---|---|
 | Scan | 176 → 128 → 64 → 32，末端 tanh | $z^T$，10 Hz 教师地形表示 |
 | Priv | 41 → 64 → 20，末端 ELU | $b^T$，50 Hz 上下文 |
-| Hist | 每帧 57 → 30。沿时间做 Conv1d，30→20 核 4 步长 2，20→10 核 2 步长 1，展平 30 → 20 | $b^S$，50 Hz 本体历史表示 |
-| Estimator | 57 → 128 → 64 → 3 | $\hat v$，两种角色均用估计速度 |
+| Hist | 每帧 55 → 30。沿时间做 Conv1d，30→20 核 4 步长 2，20→10 核 2 步长 1，展平 30 → 20 | $b^S$，50 Hz 本体历史表示 |
+| Estimator | 55 → 128 → 64 → 3 | $\hat v$，两种角色均用估计速度 |
 | TCF | 已掩码深度、25 位可信标志和末 5 帧本体，详见第 2 节 | $z^S$，10 Hz 学生地形表示 |
-| 共享 actor | [本体 57，地形 32，估计速度 3，上下文 20] → 512 → 256 → 128 → 16 | 对角高斯均值，每轴可学习标准差初始 1，回放取均值 |
-| critic | [本体 57，扫描 176，真速度 3，环境 41，历史 570] → 512 → 256 → 128 → 1 | $V_\phi$，与 actor 无共享参数 |
+| 共享 actor | [本体 55，地形 32，估计速度 3，上下文 20] 共 110 → 512 → 256 → 128 → 16 | 对角高斯均值，每轴可学习标准差初始 1，回放取均值 |
+| critic | [本体 55，扫描 176，真速度 3，环境 41，历史 550] 共 825 → 512 → 256 → 128 → 1 | $V_\phi$，与 actor 无共享参数 |
 
-核对 [ActorCritic](https://github.com/ShengqianChen/TrustLoco/blob/4577e8b0b90489a41b6d6d53b88e67a1334ce349/rsl_rl/modules/actor_critic.py#L38-L220)、[估计网络](https://github.com/ShengqianChen/TrustLoco/blob/4577e8b0b90489a41b6d6d53b88e67a1334ce349/rsl_rl/modules/estimator.py) 和 [Go2W PPO 配置](https://github.com/ShengqianChen/TrustLoco/blob/4577e8b0b90489a41b6d6d53b88e67a1334ce349/legged_gym/envs/go2w/go2w_config.py#L407-L522)。保留输入尺度，禁用额外观测归一化。角色选择为离散选择，不混合潜变量。
+核对 [ActorCritic](https://github.com/ShengqianChen/TrustLoco/blob/4577e8b0b90489a41b6d6d53b88e67a1334ce349/rsl_rl/modules/actor_critic.py#L38-L220)、[估计网络](https://github.com/ShengqianChen/TrustLoco/blob/4577e8b0b90489a41b6d6d53b88e67a1334ce349/rsl_rl/modules/estimator.py) 和 [Go2W PPO 配置](https://github.com/ShengqianChen/TrustLoco/blob/4577e8b0b90489a41b6d6d53b88e67a1334ce349/legged_gym/envs/go2w/go2w_config.py#L407-L522)。本体及线速度在环境侧先裁剪再缩放，算法端不重复处理，禁用额外观测归一化。角色选择为离散选择，不混合潜变量。
 
 ### 1.1 从一个本体观测组取出三个时间窗
 
-[上游环境](https://github.com/ShengqianChen/TrustLoco/blob/4577e8b0b90489a41b6d6d53b88e67a1334ce349/legged_gym/envs/go2w/go2w.py#L980-L1022) 在追加本帧前输出历史。[配置](https://github.com/ShengqianChen/TrustLoco/blob/4577e8b0b90489a41b6d6d53b88e67a1334ce349/legged_gym/envs/go2w/go2w_config.py#L14-L30) 未启用独立 privileged_obs，[runner](https://github.com/ShengqianChen/TrustLoco/blob/4577e8b0b90489a41b6d6d53b88e67a1334ce349/rsl_rl/runners/on_policy_runner.py#L242-L253) 使用原始完整观测。为了让 [critic 首层](https://github.com/ShengqianChen/TrustLoco/blob/4577e8b0b90489a41b6d6d53b88e67a1334ce349/rsl_rl/modules/actor_critic.py#L263-L274) 与此一致，r3la 仅输出一个按时间展平的本体键 `policy`，Go2-W 主配置为 [N,627]。下面的拆分在训练器内完成。
+[上游环境](https://github.com/ShengqianChen/TrustLoco/blob/4577e8b0b90489a41b6d6d53b88e67a1334ce349/legged_gym/envs/go2w/go2w.py#L980-L1022) 在追加本帧前输出历史。[配置](https://github.com/ShengqianChen/TrustLoco/blob/4577e8b0b90489a41b6d6d53b88e67a1334ce349/legged_gym/envs/go2w/go2w_config.py#L14-L30) 未启用独立 privileged_obs，[runner](https://github.com/ShengqianChen/TrustLoco/blob/4577e8b0b90489a41b6d6d53b88e67a1334ce349/rsl_rl/runners/on_policy_runner.py#L242-L253) 使用原始完整观测。上游 [critic 首层](https://github.com/ShengqianChen/TrustLoco/blob/4577e8b0b90489a41b6d6d53b88e67a1334ce349/rsl_rl/modules/actor_critic.py#L263-L274) 接收 847 维。修订 2 的本地实现将两个地形真值标志置零。修订 3 在 r3la 中逐帧删除这两列，保留原时间窗，宽度减少 2×11=22。Go2-W 本体只输出 `policy`，形状 [N,605]。训练器校验宽度后拆分。
 
 ```python
-frames = obs["policy"].reshape(-1, 11, 57)
-current = frames[:, -1]           # [N, 57], t
-history = frames[:, :-1]          # [N, 10, 57], t-10 ... t-1
-tcf_history = history[:, -5:]     # [N, 5, 57], t-5 ... t-1
+frames = obs["policy"].reshape(-1, 11, 55)
+current = frames[:, -1]           # [N, 55], t
+history = frames[:, :-1]          # [N, 10, 55], t-10 ... t-1
+tcf_history = history[:, -5:]     # [N, 5, 55], t-5 ... t-1
 ```
 
-上例只展示 Go2-W 数值，训练器从配置和形状校验每帧宽度与历史长度。不要直接取 `frames[:, -5:]`，否则 TCF 会错误地包含当前帧。actor 的本体和估计器使用 current。critic 按 `current, scan, velocity, priv, history.flatten(1)` 拼接，得到 57+176+3+41+570=847。首帧采用 Isaac Lab 原生回填，区别于上游刚重置后的零历史。
+上例只展示 Go2-W 数值，训练器从配置和形状校验每帧宽度与历史长度。不要直接取 `frames[:, -5:]`，否则 TCF 会错误地包含当前帧。actor 的本体和估计器使用 current。critic 按 `current, scan, velocity, priv, history.flatten(1)` 拼接，得到 **55+176+3+41+550=825**。首帧采用 Isaac Lab 原生回填，区别于上游刚重置后的零历史。
 
-[论文式 3](https://arxiv.org/pdf/2612.23745#page=3) 同时列出当前本体与历史，且论文历史含当前帧，没有规定 critic 维数。可选的去重对照只输出 10 帧，当前帧仍取最后一帧，Hist 用完整 10 帧，TCF 用其中末 5 帧。critic 按 `policy, scan, velocity, priv` 拼出 570+176+3+41=790。此时若再次拼当前帧就会重复。两种首层形状与时间语义不同，不能直接互载 critic 权重。
+[论文式 3](https://arxiv.org/pdf/2612.23745#page=3) 同时列出当前本体与历史，且论文历史含当前帧，没有规定 critic 维数。本次固定 11 帧。当前帧占扁平输入的 `550:605`，Hist 取 `0:550`，TCF 取 `275:550`。在 PPO 存储中分开保存 current 和 history。机身地形标志的删除不影响独立的 `terrain_id`，后者只供训练掩码与统计使用。视觉局部 25 位和全局 1 位继续输入 TCF。
+
+Go2-W 单帧按角速度 3、roll/pitch 2、航向误差 1、前向指令 1、相对位置 16、速度 16、上一动作 16 排列。动作顺序与关节观测一致，前 12 维按 FL、FR、RL、RR 各 hip、thigh、calf，最后 4 维为同序轮速动作。每步按该顺序保存 PPO 采样值和对数概率。目标限幅和物理延迟均在环境处理。下一帧由环境提供原始上一动作经观测项裁剪后的值。部署端按同一顺序构造历史和驱动目标，算法不增加动作重排、关节映射或延迟缓存。
 
 ### 1.2 速度估计与指令的区别
 
 论文式 2 没有单列速度估计器。此处依照 [上游替换逻辑](https://github.com/ShengqianChen/TrustLoco/blob/4577e8b0b90489a41b6d6d53b88e67a1334ce349/rsl_rl/algorithms/parkour_cts.py#L851-L859) 和 [单独监督](https://github.com/ShengqianChen/TrustLoco/blob/4577e8b0b90489a41b6d6d53b88e67a1334ce349/rsl_rl/algorithms/parkour_cts.py#L1487-L1495) 扩展。指令给出期望前进速度，估计器预测机体坐标系下实际的前、侧、竖直三轴线速度。例如前进指令为 1 m/s，轮子打滑使实际前向速度只有 0.3 m/s，监督目标的第一维就是 0.6。
 
-从当前 57 维本体得到 `v_hat`，真值标签为 `velocity = 2 × base_lin_vel_b`。PPO 动作头（无论教师或学生角色）取已分离的预测值，critic 和速度 MSE 取同一时刻的真值，禁止在原始观测中原地替换。估计器只受速度监督更新。部署保留该网络，送给 actor 前沿用训练尺度，只有报告 m/s 误差时除以 2。
+从当前 55 维本体得到 `v_hat`，真值标签为 `velocity = 2 × clip(base_lin_vel_b, −100, 100)`。PPO 动作头（无论教师或学生角色）取已分离的预测值，critic 和速度 MSE 取同一时刻的真值，禁止在原始观测中原地替换。估计器只受速度监督更新。部署保留该网络，送给 actor 前沿用训练尺度，只有报告 m/s 误差时除以 2。
 
 $$
 (z_t,b_t)=
@@ -57,7 +61,7 @@ $$
 依据 [编码器](https://github.com/ShengqianChen/TrustLoco/blob/4577e8b0b90489a41b6d6d53b88e67a1334ce349/rsl_rl/modules/depth_backbone.py#L164-L305)、[循环融合](https://github.com/ShengqianChen/TrustLoco/blob/4577e8b0b90489a41b6d6d53b88e67a1334ce349/rsl_rl/modules/depth_backbone.py#L534-L740) 及 [实际构造参数](https://github.com/ShengqianChen/TrustLoco/blob/4577e8b0b90489a41b6d6d53b88e67a1334ce349/rsl_rl/runners/on_policy_runner.py#L79-L117)。
 
 1. 帧 $d$ 形状 [N,55,85]。以行优先分 5×5 个 11×17 区域，$m_p=1$ 表示可信。把拒绝区像素先填为 −1，避免卷积把被拒内容传到相邻位置。每个视觉 token 由两层保持分辨率的卷积（1→4，核 5 和 4→8，核 3）、区域平均、线性投影，加可学习二值可信嵌入和归一化中心坐标投影得到，即 $V\in\mathbb R^{25\times8}$。
-2. Hist 窗口的末五帧展平 285 → 32 → 64，恢复为 $P\in\mathbb R^{8\times8}$。查询由本体 token 均值、全局可用位 $1-f$ 和 25 个可信位拼成，34 → 32 → 8。$f$ 为整帧拒绝标志，训练全遮挡时置真。局部检测恰好拒绝全部块时，记录局部与全局原因，注意力仍屏蔽所有视觉键。
+2. Hist 窗口的末五帧展平 275 → 32 → 64，恢复为 $P\in\mathbb R^{8\times8}$。查询由本体 token 均值、全局可用位 $1-f$ 和 25 个可信位拼成，34 → 32 → 8。$f$ 为整帧拒绝标志，训练全遮挡时置真。局部检测恰好拒绝全部块时，记录局部与全局原因，注意力仍屏蔽所有视觉键。
 3. 令 $X=[V;P]$，$q=f_q([\bar P,1-f,m])$。4 头单查询注意力，每头 2 维。PyTorch 的 key_padding_mask 中 True 代表忽略，故传 `[~m, False×8]`。输出 8 → 32，送入单层 GRU，隐藏维 128，再投影到 32 并取 tanh。
 
 **为什么四头各两维。** 25 和 8 分别是视觉块和本体 token 数量，两组 token 的特征宽度同为 8。单查询来自运动和可信状态，负责从 33 个候选中取信息。源码选 4 头，故每头投影宽度是 8/4=2。每个头都使用完整输入经自己的线性投影形成二维 Q、K、V。Q 与 K 的两个分量分别相乘再求和，V 的两个分量则按同一组权重分别求加权和，不预设某个分量代表速度、距离或某类障碍。
@@ -143,7 +147,7 @@ $$
 | [原版 priv_reg](https://github.com/ShengqianChen/TrustLoco/blob/4577e8b0b90489a41b6d6d53b88e67a1334ce349/rsl_rl/algorithms/parkour_cts.py#L1531-L1548) 在 inference_mode 下计算 | 只记录距离，不引入反向正则 | 原版把无梯度项加入标量，不应误加对 Priv 的蒸馏梯度 |
 | [速度估计](https://github.com/ShengqianChen/TrustLoco/blob/4577e8b0b90489a41b6d6d53b88e67a1334ce349/rsl_rl/algorithms/parkour_cts.py#L1476-L1495) 在 PPO 小批内重算并独立更新 | 采样期缓存速度和学生上下文，完成 PPO 后做监督 | 保证重算时学生条件固定。与上游后续小批所见速度可能不同，复核时比较同一输入的概率比与 KL |
 | [原版 AE](https://github.com/ShengqianChen/TrustLoco/blob/4577e8b0b90489a41b6d6d53b88e67a1334ce349/rsl_rl/algorithms/parkour_cts.py#L743-L784) 在采样中更新 | 延后至 update，仍按新帧顺序逐帧更新 | AE 不参与训练掩码决策，避免在本地推理模式反传。保留逐帧更新次数 |
-| 本体历史、地形标志、全局拒绝滤波 | 主实验按源码取过去 10 帧，使用管理器首帧回填。两标志恒零，阈值即时拒绝 | 分别测试论文含当前帧的 10 帧窗口、上游起始填充、仿真地形标志和指数滤波。训练输入变化需重训，滤波可用同一模型复评 |
+| 本体历史、地形标志、全局拒绝滤波 | 取过去 10 帧，管理器首帧回填。删除两个地形标志，阈值即时拒绝 | 记录与上游首帧填充和观测列的差异。指数滤波可用同一模型复评 |
 
 以上是可审查的实现差异。按单变量分别对照，保存实际配置与指标，不能把源码对照和论文口径混在同一结果行。
 
@@ -155,11 +159,11 @@ $$
 
 | 存储 | 写入时机与字段 | 生命周期 |
 |---|---|---|
-| 标准 PPO 观测 | [24,N,*]。主实验存拆分后的 current、history（展平）、scan、velocity、priv，不重复存原始 policy，加 `role_s:bool[1]`、`frame_new:bool[1]`、`z_used:32`、`b_student:20`、`v_hat:3` | 全部键共享同一小批索引。动作、旧 log π、分布参数、价值、优势和回报沿用原字段 |
-| 视觉序列 | 每个新帧存 [N,55,85] 的原图、[N,25] 的可见位、全局拒绝、Hist 窗口的末 5 帧本体、当帧扫描、累计 reset、帧序号 | 按时间追加，按环境切批。保留不足 8 帧的尾段跨轮使用，预留最多 7+5 帧容量，AE 另记已消费位置 |
+| 标准 PPO 观测 | [24,N,*]。主实验存拆分后的 current 55、history 550（展平）、scan、velocity、priv，不重复存原始 policy，加 `role_s:bool[1]`、`frame_new:bool[1]`、`z_used:32`、`b_student:20`、`v_hat:3` | 全部键共享同一小批索引。动作、旧 log π、分布参数、价值、优势和回报沿用原字段 |
+| 视觉序列 | 每个新帧存 [N,55,85] 的原图、[N,25] 的可见位、全局拒绝、Hist 窗口的末 5 帧本体 [N,5,55]、当帧扫描、累计 reset、帧序号 | 按时间追加，按环境切批。保留不足 8 帧的尾段跨轮使用，预留最多 7+5 帧容量，AE 另记已消费位置 |
 | 在线状态 | 每环境 GRU [1,N,128]、教师与学生各 [N,32] 的保持值、待重置位、固定掩码组与下一重采样时刻 | 不随 PPO 清空，结束行单独清零。角色变化不清学生记忆 |
 
-`TrustLocoActor` 继承 MLPModel，覆盖 `_get_latent_dim` 使其返回 112，配置动作头与 GaussianDistribution，再通过 `get_latent` 按第 1 节组装输入。教师行根据 priv 重算上下文，仅在教师新帧用当前 Scan 覆盖缓存，其余使用 `z_used`。用可微索引写回保留梯度。学生行读取缓存的 `b_student`。actor 注册 Scan、Priv、动作头、分布，辅助子网由算法单独持有，避免进入 PPO 默认优化器。critic 用标准 MLPModel，主实验 obs_groups 显式列出 `current, scan, velocity, priv, history`。`construct_algorithm`、`act` 和 `compute_returns` 共用一个无状态的本体切片函数，最后一步只构造 critic 所需输入，不得再次推进 GRU、掩码或写入视觉序列。`process_env_step` 的步后观测不覆盖步前快照。可选 790 维对照在 PPO 内保存 570 维 policy 而不重复存 current，actor 在需要时取末帧。
+`TrustLocoActor` 继承 MLPModel，覆盖 `_get_latent_dim` 按 `obs_dim + 32 + 3 + 20` 得到 110，配置动作头与 GaussianDistribution，再通过 `get_latent` 按第 1 节组装输入。教师行根据 priv 重算上下文，仅在教师新帧用当前 Scan 覆盖缓存，其余使用 `z_used`。用可微索引写回保留梯度。学生行读取缓存的 `b_student`。actor 注册 Scan、Priv、动作头、分布，辅助子网由算法单独持有，避免进入 PPO 默认优化器。critic 用标准 MLPModel，主实验 obs_groups 显式列出 `current, scan, velocity, priv, history`。`construct_algorithm`、`act` 和 `compute_returns` 共用一个无状态的本体切片函数，最后一步只构造 critic 所需输入，不得再次推进 GRU、掩码或写入视觉序列。`process_env_step` 的步后观测不覆盖步前快照。
 
 ### 4.2 一轮执行顺序
 
@@ -213,7 +217,11 @@ $$
 
 ## 6. 生命周期和文件范围
 
-| 拟新增文件 | 责任 |
+**宽度迁移可行。** [算法工厂](../../../rsl_rl/algorithms/trustloco_ppo.py#L43-L92) 已把 `frame_width` 传给 Hist、Estimator 和融合模块。[actor 首层](../../../rsl_rl/models/trustloco.py#L68-L88) 与 critic 从输入组推导宽度，[融合层](../../../rsl_rl/modules/trust_fusion.py#L23-L47) 用 `5 × width` 生成本体投影。无需调整卷积、注意力头、GRU、动作数、损失或优化器。
+
+由 [Go2-W agent 配置](../../../../r3la/src/r3la/tasks/trustloco/config/Unitree/Go2W/agents/rsl_rl_ppo_cfg.py) 显式给出 `frame_width=55`。同步更新 `critic_inputs`、工厂缺省值、PPO 构造参数、`split_policy` 和 `TrustFusion` 的默认宽度。内部继续传递实际配置值，禁止在网络中写死 605、825 或 110。更新测试样本和切片断言。新旧首层形状与动作顺序不同，保留 [窗口校验](../../../rsl_rl/algorithms/trustloco_ppo.py#L271-L298)，仅恢复同规格模型。旧权重不补零、不裁列，新训练模型独立建库和标定。
+
+| 现有文件 | 责任 |
 |---|---|
 | `rsl_rl/algorithms/trustloco_ppo.py` | 工厂、角色与掩码调度、步前打包、辅助更新、状态保存恢复 |
 | `rsl_rl/models/trustloco.py` | 专用 actor、历史与速度网络、仅学生推理组合 |
@@ -230,11 +238,11 @@ $$
 
 ## 7. 验证方法与失败判据
 
-以下是后续建议测试，尚未运行。先用小张量固定初值，再在 r3la 的真实步进中复查。
+以下为迁移后的验证范围。测试及 r3la 集成结果见[实验记录](experiments.md)，未覆盖的正式实验仍需单独验收。
 
 | 检查 | 预期证据 |
 |---|---|
-| 本体与价值输入 | 用环境号、时间戳和项号标记每帧。核验 11×57 中末帧只出现一次，Hist 和 TCF 截止 t−1，critic 847 维。对照 10×57 含本帧且 critic 790 维。检查末步估值不改变在线状态。速度真值变化不改变 actor 输出（固定其余输入） |
+| 本体与价值输入 | 用环境号、时间戳和项号标记每帧。核验 11×55 共 605 维，末帧在 critic 只出现一次，Hist 550 和 TCF 275 均截止 t−1，actor 110、critic 825、动作 16。拒绝缺帧、旧宽度和不匹配的检查点。检查末步估值不改变在线状态。速度真值变化不改变 actor 输出（固定其余输入） |
 | 接口和调度 | N=4 时 k=2999、3000、4000、5000 的学生行数应为 0、0、2、4。第 5000 轮冻结 Scan，第 6999/7000 轮跨掩码边界。resume 后判定一致 |
 | PPO 概率重放 | 更新前固定同一批原动作，打乱顺序再复算，概率比接近 1。全教师、混合、全学生与无新帧均测试。保存旧动作应为环境裁剪前值 |
 | 梯度路径 | 逐个损失单独 backward，非退化输入验证目标子网有有限非零梯度，禁止路径为零或 None。检查冻结后权重不变、参数 ID 不重复。用小规模双精度中心差分验证连续部分，避开裁剪和硬阈值拐点 |
@@ -244,3 +252,16 @@ $$
 | 集成 | 固定确定性轨迹比较训练学生、独立回放和部署输出。移除特权输入仍可运行。验证超时有补偿、跌倒无补偿，并回归已有 PPO、存储和 runner 测试 |
 
 记录控制步吞吐、采样与更新耗时、峰值显存和分模块梯度。对 [上游 update](https://github.com/ShengqianChen/TrustLoco/blob/4577e8b0b90489a41b6d6d53b88e67a1334ce349/rsl_rl/algorithms/parkour_cts.py#L1442-L1449) 一次物化所有小批的做法，迁移时直接使用本地迭代器。重点监控序列尾段、AE 重建与最近邻临时张量的峰值。上述均属设计预估，不含优化收益声明。
+
+### 7.1 双后端验证
+
+迁移范围见 [r3la §2.5–2.7 与 §4.1](../../../../r3la/docs/issues/trustloco/technical-design.md)。默认后端为 Newton MJWarp，OVPhysX 保留作基线。执行器、接触、材料和碰撞表示由环境管理。算法端不引入按后端切换的分支，不改变网络、损失、调度或检查点格式。
+
+- **动作和概率。** 保留策略采样的 16 维原动作、旧 log-prob 与上一动作语义。环境内的目标限幅、延迟和速度相关力矩包络不回写 PPO 动作。固定同一 TensorDict、隐状态、随机种子、掩码及参数，检查两个入口的当前帧、历史、角色选择、价值输入和更新前概率比。真实物理轨迹可不同。
+- **速度与监督。** 电机速度单位为 rad/s，速度估计器监督仍是基座坐标系三轴线速度。不得用关节限速代替基座标签。priv 中摩擦按机器人统一标签，增益按腿轮动作顺序，四足接触仍由物理历史计算。保持 55×11、Hist 550、TCF 275、actor 110、critic 825。
+- **地形与视觉。** 不把后端、几何误差或超速标志追加给网络。深度、扫描、边缘、奖励和轨迹需对应同一几何协议。保留每 5 步视觉更新与异步 done 复位。采集和校准记录后端、地形表示、种子与模型摘要。更换物理配置进行正式训练后重新采集并校准，不能混用两种地图的数据冒充同一协议。
+- **放行。** 各后端分别验证短调度、断点续训、学生推理和评估，再检查正式调度。记录 KL、各项损失、按地形的退出原因和超速分布。E09 的两轮只证明接口能执行。单网格验证与采样、更新耗时见 [E12](experiments.md)。
+
+### 7.2 PPO 计时边界
+
+按是否凑齐八帧分组。5 轮均值中，视觉自编码器约 912 ms，融合约 700 ms，基础 PPO 约 295 ms，余量主要来自估计器和本体历史监督。融合仅在三个完整窗口执行，每次约 1.17 s。视觉更新占学习时间约 80%。主机标量读取有等待，需结合设备时间解释。详见 [E12](experiments.md)。未实施额外优化。

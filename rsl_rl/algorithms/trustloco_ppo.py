@@ -22,7 +22,7 @@ from rsl_rl.storage.depth_sequence import DepthSequence, Frame
 from rsl_rl.storage.rollout_storage import RolloutStorage
 
 
-def critic_inputs(obs: TensorDict, width: int = 57) -> TensorDict:
+def critic_inputs(obs: TensorDict, width: int = 55) -> TensorDict:
     """Pack only the five value inputs without advancing the camera."""
     current, history = split_policy(obs["policy"], width)
     return TensorDict(
@@ -44,7 +44,7 @@ class TrustLocoPPO(PPO):
         """Resolve the runner configuration against a compact rollout schema."""
         if cfg.get("multi_gpu") or cfg["algorithm"].get("use_mixed_precision"):
             raise ValueError("TrustLoco requires single-device FP32 training")
-        width = cfg["algorithm"].get("frame_width", 57)
+        width = cfg["algorithm"].get("frame_width", 55)
         sizes = {
             "scan": (176,),
             "velocity": (3,),
@@ -70,7 +70,7 @@ class TrustLocoPPO(PPO):
         critic: MLPModel,
         storage: RolloutStorage,
         *,
-        frame_width: int = 57,
+        frame_width: int = 55,
         student_start: int = 3000,
         student_end: int = 5000,
         mask_start: int = 7000,
